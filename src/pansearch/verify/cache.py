@@ -6,12 +6,13 @@ import sqlite3
 import time
 from pathlib import Path
 
-from ..core.config import CACHE_DIR, DEFAULT_DB, cfg_float, verify_cfg
+from ..core.config import CACHE_DIR, DEFAULT_DB, cfg_float, verify_cfg, verify_db_path
 from ..core.logging import get_logger
 from ..core.models import Status, VerifyResult
 
-logger = get_logger("store")
+logger = get_logger(__name__)
 
+_INITIAL_DEFAULT_DB = DEFAULT_DB
 _DEAD_STATUSES = (Status.DEAD.value, Status.NOT_FOUND.value)
 
 # 缓存语义版本：新增字段 / 改变判定逻辑时 +1，旧缓存自动失效
@@ -26,8 +27,10 @@ CREATE TABLE IF NOT EXISTS verify_cache (
     note         TEXT,
     checked_at   REAL NOT NULL,
     pwd_verified INTEGER NOT NULL DEFAULT 0,
-    title_hint   TEXT
+    title_hint   TEXT,
+    size_hint    TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_verify_checked_at ON verify_cache(checked_at);
 CREATE TABLE IF NOT EXISTS search_log (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     kw       TEXT NOT NULL,
@@ -35,6 +38,7 @@ CREATE TABLE IF NOT EXISTS search_log (
     hits     INTEGER,
     alive    INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_search_log_ts ON search_log(ts);
 -- 确认失效的分享，永久记录（不随验活缓存过期）：检索时直接跳过，不再占验活预算
 CREATE TABLE IF NOT EXISTS dead_links (
     key        TEXT PRIMARY KEY,   -- 资源键，与 Resource.key 相同（baidu:<surl> / quark:host/path）
@@ -44,6 +48,16 @@ CREATE TABLE IF NOT EXISTS dead_links (
     marked_at  REAL NOT NULL
 );
 """
+
+
+def _default_db() -> Path:
+    if DEFAULT_DB != _INITIAL_DEFAULT_DB:
+        return Path(DEFAULT_DB)
+    return verify_db_path()
+
+
+def _ro_uri(target: Path) -> str:
+    return f"{target.resolve().as_uri()}?mode=ro"
 
 
 def dead_key(surl_or_key: str) -> str:
@@ -59,20 +73,24 @@ def dead_subset(keys, path: str | Path | None = None) -> set[str]:
     共享缓存连接抢同一个 sqlite 句柄；WAL 下只读连接毫秒级。库或表不存在时返回空集。
     """
     keys = [k for k in dict.fromkeys(keys) if k]
-    target = Path(path or DEFAULT_DB)
+    target = Path(path) if path is not None else _default_db()
     if not keys or not target.exists():
         return set()
     out: set[str] = set()
     try:
-        conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=2)
+        conn = sqlite3.connect(_ro_uri(target), uri=True, timeout=2)
     except sqlite3.Error:
         return set()
     try:
         for i in range(0, len(keys), 500):
             chunk = keys[i:i + 500]
             marks = ",".join("?" * len(chunk))
-            out.update(k for (k,) in conn.execute(
-                f"SELECT key FROM dead_links WHERE key IN ({marks})", chunk))
+            out.update(
+                k
+                for (k,) in conn.execute(
+                    f"SELECT key FROM dead_links WHERE key IN ({marks})", chunk
+                )
+            )
     except sqlite3.Error:
         return set()
     finally:
@@ -86,9 +104,15 @@ class VerifyCache:
     注意：状态依赖提取码（码对=alive / 码错=wrong_pwd），所以缓存键必须带上 pwd。
     """
 
-    def __init__(self, path: str | Path | None = None, ttl_hours: float = 6.0, *,
-                 dead_ttl_hours: float | None = None, busy_timeout_ms: int = 5000):
-        self.path = Path(path or DEFAULT_DB)
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        ttl_hours: float = 6.0,
+        *,
+        dead_ttl_hours: float | None = None,
+        busy_timeout_ms: int = 5000,
+    ):
+        self.path = Path(path) if path is not None else _default_db()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ttl = ttl_hours * 3600
         # 死链单独一个长 TTL：失效的分享几乎不会复活，6 小时就重验等于把验活预算
@@ -103,40 +127,34 @@ class VerifyCache:
             str(self.path), check_same_thread=False, timeout=self.busy_timeout_ms / 1000
         )
         self._configure()
-        had_dead_table = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dead_links'"
-        ).fetchone() is not None
+        had_dead_table = (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dead_links'"
+            ).fetchone()
+            is not None
+        )
         self.conn.executescript(_SCHEMA)
         self._migrate(backfill_dead=not had_dead_table)
         self.conn.commit()
 
+    def __enter__(self) -> VerifyCache:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     def _configure(self) -> None:
-        """并发相关 PRAGMA —— 必须在任何读写之前执行。
-
-        为什么必须有：VerifierPool 没收到外部 cache 时会自己建一个 VerifyCache，
-        而 Web 的每个搜索请求都会走到那里（各自一条连接），uvicorn 单进程也能并发
-        处理多个请求。默认 rollback-journal 模式下两个连接同时写 verify_cache，
-        后到的写会**立刻**抛 database is locked（用户侧表现为搜索接口报错），
-        多个进程（Web + 定时复验 + CLI）同时写也是同一个问题。
-
-        * journal_mode=WAL：读写互不阻塞
-        * busy_timeout：真的撞上写锁时排队等待重试，而不是直接失败
-        * synchronous=NORMAL：WAL 下的常规选择（省一次 fsync，崩溃安全性不降级到
-          "可能损坏"，最坏丢最近若干个事务）
-        """
+        """并发相关 PRAGMA —— 必须在任何读写之前执行。"""
         try:
             mode = self.conn.execute("PRAGMA journal_mode=WAL").fetchone()
-            logger.debug("验活缓存 journal_mode=%s path=%s",
-                         mode[0] if mode else "?", self.path)
+            logger.debug("验活缓存 journal_mode=%s path=%s", mode[0] if mode else "?", self.path)
         except sqlite3.Error as exc:
-            # 网络盘 / 某些容器文件系统不支持 WAL。退化回默认模式也要能跑，但必须留痕：
-            # 那种环境下并发写冲突会重新变成 database is locked。
             logger.warning("开启 WAL 失败，退回默认 journal 模式（path=%s）：%s", self.path, exc)
         self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         self.conn.execute("PRAGMA synchronous=NORMAL")
 
     def _migrate(self, *, backfill_dead: bool = False) -> None:
-        """旧库补列，避免升级后读不到 pwd_verified。"""
+        """旧库补列，严格向后兼容（不升 CACHE_VERSION，不破坏既有缓存）。"""
         cols = {row[1] for row in self.conn.execute("PRAGMA table_info(verify_cache)")}
         if "pwd_verified" not in cols:
             self.conn.execute(
@@ -144,11 +162,14 @@ class VerifyCache:
             )
         if "title_hint" not in cols:
             self.conn.execute("ALTER TABLE verify_cache ADD COLUMN title_hint TEXT")
+        if "size_hint" not in cols:
+            self.conn.execute("ALTER TABLE verify_cache ADD COLUMN size_hint TEXT")
         # 死链表是后加的：第一次建表时把缓存里已经验出的死链一次性补进去
         if backfill_dead:
             rows = self.conn.execute(
                 "SELECT surl, status, errno, note, checked_at FROM verify_cache"
-                f" WHERE status IN ({','.join('?' * len(_DEAD_STATUSES))})", _DEAD_STATUSES,
+                f" WHERE status IN ({','.join('?' * len(_DEAD_STATUSES))})",
+                _DEAD_STATUSES,
             ).fetchall()
             backfill = []
             for surl, status, errno, note, checked_at in rows:
@@ -157,7 +178,9 @@ class VerifyCache:
                     backfill.append((dead_key(parts[1]), status, errno, note, checked_at))
             self.conn.executemany(
                 "INSERT OR IGNORE INTO dead_links (key, status, errno, note, marked_at)"
-                " VALUES (?, ?, ?, ?, ?)", backfill)
+                " VALUES (?, ?, ?, ?, ?)",
+                backfill,
+            )
 
     @staticmethod
     def make_key(surl: str, pwd: str | None = None) -> str:
@@ -166,13 +189,13 @@ class VerifyCache:
 
     def get(self, surl: str, pwd: str | None = None) -> VerifyResult | None:
         row = self.conn.execute(
-            "SELECT status, errno, method, note, checked_at, pwd_verified, title_hint"
+            "SELECT status, errno, method, note, checked_at, pwd_verified, title_hint, size_hint"
             " FROM verify_cache WHERE surl = ?",
             (self.make_key(surl, pwd),),
         ).fetchone()
         if not row:
             return None
-        status, errno, method, note, checked_at, pwd_verified, title_hint = row
+        status, errno, method, note, checked_at, pwd_verified, title_hint, size_hint = row
         ttl = self.dead_ttl if status in _DEAD_STATUSES else self.ttl
         if ttl > 0 and time.time() - checked_at > ttl:
             return None
@@ -188,13 +211,14 @@ class VerifyCache:
             checked_at=_dt(checked_at),
             pwd_verified=bool(pwd_verified),
             title_hint=title_hint,
+            size_hint=size_hint,
         )
 
     def put(self, surl: str, result: VerifyResult, pwd: str | None = None) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO verify_cache"
-            " (surl, status, errno, method, note, checked_at, pwd_verified, title_hint)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " (surl, status, errno, method, note, checked_at, pwd_verified, title_hint, size_hint)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 self.make_key(surl, pwd),
                 result.status.value,
@@ -204,6 +228,7 @@ class VerifyCache:
                 time.time(),
                 1 if result.pwd_verified else 0,
                 result.title_hint,
+                result.size_hint,
             ),
         )
         self.conn.commit()
@@ -211,8 +236,11 @@ class VerifyCache:
     def stats(self) -> dict:
         row = self.conn.execute("SELECT COUNT(*) FROM verify_cache").fetchone()
         dead = self.conn.execute("SELECT COUNT(*) FROM dead_links").fetchone()
-        return {"cached_links": row[0] if row else 0,
-                "dead_links": dead[0] if dead else 0, "db": str(self.path)}
+        return {
+            "cached_links": row[0] if row else 0,
+            "dead_links": dead[0] if dead else 0,
+            "db": str(self.path),
+        }
 
     # ------------------------------------------------------------------ 永久死链
     def mark_dead(self, key: str, result: VerifyResult) -> None:
@@ -227,8 +255,10 @@ class VerifyCache:
         self.conn.commit()
 
     def is_dead(self, key: str) -> bool:
-        return self.conn.execute("SELECT 1 FROM dead_links WHERE key = ?",
-                                 (dead_key(key),)).fetchone() is not None
+        return (
+            self.conn.execute("SELECT 1 FROM dead_links WHERE key = ?", (dead_key(key),)).fetchone()
+            is not None
+        )
 
     def clear_dead(self, key: str | None = None) -> int:
         """撤销死链标记：给 key 只撤一条，不给则清空（验活规则出错时的后悔药）。"""
@@ -239,53 +269,172 @@ class VerifyCache:
         self.conn.commit()
         return max(0, cur.rowcount)
 
+    def dead_summary(self, limit: int = 50) -> dict:
+        """汇总永久死链表统计与最近记录，避免外部直接碰 `.conn`。"""
+        by_status = {
+            str(status): int(cnt)
+            for status, cnt in self.conn.execute(
+                "SELECT status, COUNT(*) FROM dead_links GROUP BY status ORDER BY COUNT(*) DESC"
+            ).fetchall()
+        }
+        recent_rows = self.conn.execute(
+            "SELECT key, status, errno, note, marked_at FROM dead_links"
+            " ORDER BY marked_at DESC LIMIT ?",
+            (max(0, int(limit)),),
+        ).fetchall()
+        return {
+            "total": sum(by_status.values()),
+            "by_status": by_status,
+            "recent": [
+                {
+                    "key": key,
+                    "status": status,
+                    "errno": errno,
+                    "note": note,
+                    "marked_at": float(marked_at),
+                }
+                for key, status, errno, note, marked_at in recent_rows
+            ],
+        }
+
     # ------------------------------------------------------------------ 定时复验
-    def stale(self, older_than_hours: float, limit: int = 200) -> list[dict]:
+    def stale(
+        self,
+        older_than_hours: float,
+        limit: int = 200,
+        *,
+        dead_retry_days: float | None = 30.0,
+        now: float | None = None,
+    ) -> list[dict]:
         """列出已经/即将过期的缓存条目，供定时复验使用。
 
-        为什么要它：验活缓存有 TTL（默认 6 小时），过期后**下一次搜索才会去重验**——
-        也就是说一个关键词可能半年没人搜过，它下面的链接就半年没被复核过。
-        定时任务按"最久没验的先验"把队列推平，而不是靠用户偶然搜到。
-
-        返回 [{key, pwd, status, checked_at, age_hours}]；key 是资源键
-        （baidu:1AbC / quark:pan.quark.cn/s/xxx），复验时用它重建 Resource。
+        死链重试截止时间下推到 SQL 过滤，避免大量未满 dead_retry_days 的老死链堵在
+        ORDER BY checked_at ASC 队头造成活链饿死；同时将百度裸 surl 经 dead_key()
+        归一为 `baidu:<surl>`，使下游 rebuild_url() 能够正常重建 URL。
         """
-        cutoff = time.time() - older_than_hours * 3600
-        rows = self.conn.execute(
-            "SELECT surl, status, checked_at FROM verify_cache"
-            " WHERE checked_at <= ? ORDER BY checked_at ASC LIMIT ?",
-            (cutoff, int(limit)),
-        ).fetchall()
+        ref_now = time.time() if now is None else float(now)
+        cutoff = ref_now - older_than_hours * 3600
+        if dead_retry_days is not None:
+            dead_cutoff = min(cutoff, ref_now - dead_retry_days * 86400)
+            rows = self.conn.execute(
+                "SELECT surl, status, checked_at FROM verify_cache"
+                " WHERE checked_at <= ?"
+                "   AND (status NOT IN (?, ?) OR checked_at <= ?)"
+                " ORDER BY checked_at ASC LIMIT ?",
+                (cutoff, _DEAD_STATUSES[0], _DEAD_STATUSES[1], dead_cutoff, int(limit)),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT surl, status, checked_at FROM verify_cache"
+                " WHERE checked_at <= ? ORDER BY checked_at ASC LIMIT ?",
+                (cutoff, int(limit)),
+            ).fetchall()
         out: list[dict] = []
         for surl, status, checked_at in rows:
-            # 缓存键格式：v{CACHE_VERSION}|<resource_key>|<pwd>
+            # 缓存键格式：v{CACHE_VERSION}|<resource_key_or_baidu_surl>|<pwd>
             # （旧库可能残留不带版本前缀的键，拆不出两段就跳过这一条）
             parts = str(surl).split("|")
-            if len(parts) < 2:
+            if len(parts) < 2 or not parts[1]:
                 continue
             out.append({
-                "key": parts[1],
+                "key": dead_key(parts[1]),
                 "pwd": parts[2] if len(parts) > 2 and parts[2] else None,
                 "status": status,
                 "checked_at": checked_at,
-                "age_hours": round((time.time() - checked_at) / 3600, 1),
+                "age_hours": round((ref_now - checked_at) / 3600, 1),
             })
         return out
 
-    def pending_count(self, older_than_hours: float) -> int:
-        cutoff = time.time() - older_than_hours * 3600
-        row = self.conn.execute(
-            "SELECT COUNT(*) FROM verify_cache WHERE checked_at <= ?", (cutoff,)
-        ).fetchone()
+    def pending_count(
+        self,
+        older_than_hours: float,
+        *,
+        dead_retry_days: float | None = 30.0,
+        now: float | None = None,
+    ) -> int:
+        ref_now = time.time() if now is None else float(now)
+        cutoff = ref_now - older_than_hours * 3600
+        if dead_retry_days is not None:
+            dead_cutoff = min(cutoff, ref_now - dead_retry_days * 86400)
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM verify_cache"
+                " WHERE checked_at <= ?"
+                "   AND (status NOT IN (?, ?) OR checked_at <= ?)",
+                (cutoff, _DEAD_STATUSES[0], _DEAD_STATUSES[1], dead_cutoff),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM verify_cache WHERE checked_at <= ?",
+                (cutoff,),
+            ).fetchone()
         return int(row[0]) if row else 0
 
-
+    # ------------------------------------------------------------------ 搜索历史
     def log_search(self, kw: str, hits: int, alive: int) -> None:
         self.conn.execute(
             "INSERT INTO search_log (kw, ts, hits, alive) VALUES (?, ?, ?, ?)",
             (kw, time.time(), hits, alive),
         )
         self.conn.commit()
+
+    def recent_searches(self, limit: int = 20) -> list[dict]:
+        """按最近一次搜索时间倒序返回去重后的搜索历史。"""
+        rows = self.conn.execute(
+            "SELECT s.kw, COUNT(*) AS cnt, MAX(s.ts) AS last_ts,"
+            "       (SELECT hits FROM search_log s2 WHERE s2.kw = s.kw"
+            "        ORDER BY s2.ts DESC, s2.id DESC LIMIT 1),"
+            "       (SELECT alive FROM search_log s2 WHERE s2.kw = s.kw"
+            "        ORDER BY s2.ts DESC, s2.id DESC LIMIT 1)"
+            " FROM search_log s"
+            " GROUP BY s.kw"
+            " ORDER BY last_ts DESC"
+            " LIMIT ?",
+            (max(0, int(limit)),),
+        ).fetchall()
+        return [
+            {
+                "kw": str(kw),
+                "count": int(cnt),
+                "last_ts": float(last_ts),
+                "hits": int(hits) if hits is not None else 0,
+                "alive": int(alive) if alive is not None else 0,
+            }
+            for kw, cnt, last_ts, hits, alive in rows
+            if str(kw or "").strip()
+        ]
+
+    def clear_search_history(self, kw: str | None = None) -> int:
+        """清除搜索历史：传入 kw 只删该词，否则清空全部。"""
+        if kw is not None:
+            cur = self.conn.execute("DELETE FROM search_log WHERE kw = ?", (kw,))
+        else:
+            cur = self.conn.execute("DELETE FROM search_log")
+        self.conn.commit()
+        return max(0, cur.rowcount)
+
+    def popular_keywords(
+        self,
+        days: int | float | None = 30,
+        limit: int = 40,
+        *,
+        now: float | None = None,
+    ) -> list[tuple[str, int]]:
+        """返回最近 days 天（None/<=0 表示全量）内按搜索次数倒序的热门关键词与次数。"""
+        lim = max(0, int(limit))
+        if days is not None and days > 0:
+            since = (time.time() if now is None else float(now)) - float(days) * 86400
+            rows = self.conn.execute(
+                "SELECT kw, COUNT(*) AS cnt FROM search_log WHERE ts >= ?"
+                " GROUP BY kw ORDER BY cnt DESC, MAX(ts) DESC LIMIT ?",
+                (since, lim),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT kw, COUNT(*) AS cnt FROM search_log"
+                " GROUP BY kw ORDER BY cnt DESC, MAX(ts) DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [(str(kw), int(cnt)) for kw, cnt in rows if str(kw or "").strip()]
 
     def close(self) -> None:
         self.conn.close()

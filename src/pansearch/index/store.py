@@ -2,20 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
 from pathlib import Path
 
-from ..core.config import CACHE_DIR
+from ..core.config import CACHE_DIR, tg_index_db_path
+from ..core.logging import get_logger
 from ..parsing.query import query_info, query_terms
 from . import search as _search
 from . import text as _text
 from .parser import TgMessage
 from .text import ngram_encode
 
+logger = get_logger(__name__)
+
 DEFAULT_DB = CACHE_DIR / "tg_index.sqlite3"
+_INITIAL_DEFAULT_DB = DEFAULT_DB
 _KEEP = object()  # mark_channel：保持原值
+
+
+def _default_db() -> Path:
+    if DEFAULT_DB != _INITIAL_DEFAULT_DB:
+        return Path(DEFAULT_DB)
+    return tg_index_db_path()
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tg_messages (
@@ -74,16 +86,37 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tg_vocab USING fts5vocab('tg_fts','row');
 class TgIndex:
     """TG 消息的本地索引（SQLite）。"""
 
-    def __init__(self, path: str | Path | None = None):
-        self.path = Path(path or DEFAULT_DB)
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        read_only: bool = False,
+        busy_timeout_ms: int = 15000,
+    ):
+        self.path = Path(path) if path is not None else _default_db()
+        self.read_only = bool(read_only)
+        self.busy_timeout_ms = max(0, int(busy_timeout_ms))
+        if self.read_only:
+            if not self.path.exists():
+                raise FileNotFoundError(self.path)
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
+            self.conn = sqlite3.connect(
+                uri, uri=True, check_same_thread=False, timeout=self.busy_timeout_ms / 1000
+            )
+            self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+            return
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=15)
+        self.conn = sqlite3.connect(
+            str(self.path), check_same_thread=False, timeout=self.busy_timeout_ms / 1000
+        )
+        self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         # WAL：launchd 每小时深挖一轮、一次写几十万行，rollback journal 下写事务期间
         # Web 端的检索会被整段阻塞甚至报 database is locked。WAL 读写互不阻塞。
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass  # 另一进程正持有写锁：下次打开再切
+        except sqlite3.Error as exc:
+            logger.warning("TG 索引开启 WAL 失败（path=%s）：%s", self.path, exc)
         self.conn.execute("PRAGMA synchronous=NORMAL")
         existed = (
             self.conn.execute(
@@ -116,6 +149,26 @@ class TgIndex:
             self._set_meta("fts_built", "1")
         self.conn.commit()
 
+    def __enter__(self) -> TgIndex:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def interrupt(self) -> None:
+        """中止当前连接上正在执行的 SQL（供超时/取消路径及时释放工作线程）。"""
+        try:
+            self.conn.interrupt()
+        except sqlite3.Error:
+            pass
+
+    def _get_meta(self, key: str) -> str | None:
+        try:
+            row = self.conn.execute("SELECT value FROM tg_meta WHERE key = ?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return str(row[0]) if row and row[0] is not None else None
+
     def _set_meta(self, key: str, value: str) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO tg_meta(key, value) VALUES (?, ?)", (key, str(value))
@@ -123,8 +176,7 @@ class TgIndex:
 
     def fts_ready(self) -> bool:
         """FTS 索引是否是**完整**的（旧库未回填时为 False，检索回退 LIKE）。"""
-        row = self.conn.execute("SELECT value FROM tg_meta WHERE key='fts_built'").fetchone()
-        return bool(row and row[0] == "1")
+        return self._get_meta("fts_built") == "1"
 
     # ---- 写入 ----
     def upsert(self, messages: list[TgMessage]) -> int:
@@ -132,11 +184,10 @@ class TgIndex:
         return self.upsert_counted(messages)[0]
 
     def upsert_counted(self, messages: list[TgMessage]) -> tuple[int, int]:
-        """写入消息，返回 (新增条数, 其中含链接的条数)。
+        """写入消息，返回 (新增条数, 含链接消息净增量 delta_links)。
 
-        已有且内容没变的消息直接跳过：原来一律 INSERT OR REPLACE，重翻已索引的页面时
-        每条都要删一次、重建一次 FTS 倒排，而且 rowcount 把"原样覆盖"也算成新增 ——
-        日志连续几天显示每轮"新增 2.4 万条"，总数却只多了几条。
+        已有且内容没变的消息直接跳过；已有消息被编辑导致链接有无变化时，精确反映
+        delta_links（+1 / -1），避免 tg_channels.link_count 长期漂移。
         """
         if not messages:
             return 0, 0
@@ -157,16 +208,22 @@ class TgIndex:
 
         now = time.time()
         rows = []
-        new = new_links = 0
+        new = delta_links = 0
         written: set[tuple[str, int]] = set()
         for m in messages:
             key = (m.channel, m.msg_id)
             links = json.dumps(m.links, ensure_ascii=False)
             if key in written or existing.get(key) == (m.text, links):
                 continue
+            has_links = bool(m.links)
             if key not in existing:
                 new += 1
-                new_links += 1 if m.links else 0
+                delta_links += 1 if has_links else 0
+            else:
+                old_links = existing[key][1]
+                had_links = bool(old_links) and old_links != "[]"
+                if has_links != had_links:
+                    delta_links += 1 if has_links else -1
             written.add(key)
             # 无链接消息的正文检索用不到，但频道/站点反查（找 t.me/xxx 提及）靠它，照存；
             # 要省空间用 `pansearch index compact`（约 0.9 GB / 10 GB）。
@@ -187,7 +244,7 @@ class TgIndex:
                 rows,
             )
             self.conn.commit()
-        return new, new_links
+        return new, delta_links
 
     # ---- FTS5 索引构建 ----
     def build_fts(self, *, batch: int = 2000) -> dict:
@@ -241,11 +298,7 @@ class TgIndex:
     ) -> None:
         """更新频道游标与统计。
 
-        added=(新增条数, 其中含链接条数) 时增量更新计数。原来每次都对该频道全量
-        COUNT + SUM(links != '[]')：后者要读正文所在的数据页，51 万条的大频道一次就是
-        几百 MB 读盘，每小时 457 个频道各来一遍。旧库没有 link_count 时仍全量统计一次。
-        gap：抓最新留下的缺口 (gap_hi, gap_lo)，None 表示已补齐，缺省保持原值。
-        empty：最新页是否为空（True 累加连续空轮数，False 清零，None 不变）。
+        added=(新增条数, 含链接条数净增量) 时增量更新计数，避免每轮对大频道全表扫描。
         """
         prev = self.conn.execute(
             "SELECT newest_id, oldest_id, exhausted, msg_count, link_count,"
@@ -254,7 +307,8 @@ class TgIndex:
             (channel,),
         ).fetchone()
         if added is not None and prev is not None and prev[4] is not None:
-            count, links = int(prev[3] or 0) + added[0], int(prev[4]) + added[1]
+            count = max(0, int(prev[3] or 0) + added[0])
+            links = max(0, int(prev[4]) + added[1])
         else:
             count, links = self.conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(links != '[]'), 0) FROM tg_messages"
@@ -329,10 +383,7 @@ class TgIndex:
         return row[0] if row and row[0] is not None else None
 
     def channel_yield(self) -> dict[str, tuple[int, int | None, bool]]:
-        """{频道: (已索引消息数, 含链接消息数, 是否已挖到底)}，读 tg_channels 的缓存值。
-
-        link_count 为 None 表示旧库还没被新版 mark_channel 统计过（下一轮抓取后补齐）。
-        """
+        """{频道: (已索引消息数, 含链接消息数, 是否已挖到底)}，读 tg_channels 的缓存值。"""
         return {
             ch: (int(n or 0), links, bool(done))
             for ch, n, links, done in self.conn.execute(
@@ -341,12 +392,7 @@ class TgIndex:
         }
 
     def compact(self, *, batch: int = 20000, vacuum: bool = False) -> dict:
-        """清空无链接消息的正文（保留行作为翻页/统计的占位），可选 VACUUM 回收磁盘。
-
-        代价：之后无法再从这些消息里反查 t.me/xxx 频道提及（频道扩容的主要候选来源）。
-        实测可省约 0.9 GB（10 GB 库）。VACUUM 需要约等于库大小的临时磁盘空间、
-        耗时数分钟，且期间独占数据库，所以默认不做。
-        """
+        """清空无链接消息的正文（保留行作为翻页/统计的占位），可选 VACUUM 回收磁盘。"""
         last, cleared = 0, 0
         while True:
             row = self.conn.execute(
@@ -368,15 +414,28 @@ class TgIndex:
             self.conn.execute("VACUUM")
         return {"cleared": cleared, "vacuumed": vacuum}
 
-    def normalize_channel_keys(self, known: list[str]) -> int:
+    def normalize_channel_keys(self, known: list[str], *, force: bool = False) -> int:
         """把历史遗留的频道键（大小写/别名不一致）归并到配置里的标准名。
 
-        修复过的问题：data-post 写 `Baidu_Netdisk`、配置写 `Baidu_netdisk`，
-        结果消息存进了另一个键，频道表里该频道显示 0 条、深度统计失真。
+        先用 O(channels) 的 `tg_channels` 检查 + `tg_meta` 的清单摘要守卫，清单未变且
+        `tg_channels` 无大小写漂移时直接返回 0，避免每轮抓取都扫描 570 万行 `tg_messages`。
         """
         canonical: dict[str, str] = {}
         for c in known:
             canonical.setdefault(c.lower(), c)  # 与 load_channels 一致：第一次出现的写法
+        digest = hashlib.sha256(
+            "\n".join(f"{k}={v}" for k, v in sorted(canonical.items())).encode("utf-8")
+        ).hexdigest()[:16]
+
+        ch_rows = [
+            str(ch) for (ch,) in self.conn.execute("SELECT channel FROM tg_channels").fetchall()
+        ]
+        mismatched_channels = [
+            ch for ch in ch_rows if (target := canonical.get(ch.lower())) and target != ch
+        ]
+        if not force and not mismatched_channels and self._get_meta("channel_keys_hash") == digest:
+            return 0
+
         moved = 0
         rows = self.conn.execute("SELECT DISTINCT channel FROM tg_messages").fetchall()
         for (ch,) in rows:
@@ -388,23 +447,19 @@ class TgIndex:
                         (target, ch),
                     )
                     moved += 1
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
+                    logger.warning("归并 tg_messages 频道键失败 %s -> %s：%s", ch, target, exc)
                     continue
-        for (ch,) in self.conn.execute("SELECT channel FROM tg_channels").fetchall():
-            target = canonical.get(str(ch).lower())
-            if target and target != ch:
-                self._merge_channel_row(ch, target)
-                moved += 1
-        if moved:
-            self.conn.commit()
+        for ch in mismatched_channels:
+            target = canonical[ch.lower()]
+            self._merge_channel_row(ch, target)
+            moved += 1
+        self._set_meta("channel_keys_hash", digest)
+        self.conn.commit()
         return moved
 
     def _merge_channel_row(self, src: str, target: str) -> None:
-        """把频道表里 src 这一行并进 target：游标取并集，不能整行覆盖。
-
-        原来用 UPDATE OR REPLACE，src 行直接顶掉 target 行 —— target 已经深挖到的
-        oldest_id 被 src 的浅游标覆盖，下一轮又从头翻。计数置空，下次抓取时重新统计。
-        """
+        """把频道表里 src 这一行并进 target：游标取并集，不能整行覆盖。"""
         cols = "newest_id, oldest_id, exhausted, last_crawl, last_status, empty_streak"
         a = self.conn.execute(
             f"SELECT {cols} FROM tg_channels WHERE channel = ?", (src,)
@@ -440,14 +495,17 @@ class TgIndex:
 
     # ---- 查询 ----
     def is_empty(self) -> bool:
-        return self.conn.execute("SELECT 1 FROM tg_messages LIMIT 1").fetchone() is None
+        try:
+            return self.conn.execute("SELECT 1 FROM tg_messages LIMIT 1").fetchone() is None
+        except sqlite3.OperationalError:
+            return True
 
     def search(self, kw: str, limit: int = 500) -> list[dict]:
         """按关键词检索本地索引。
 
         有完整 FTS5 索引时走 **BM25**（CJK bigram 倒排，毫秒级、真 IDF 排序）；
-        没有（旧库尚未 build_fts）就回退 `LIKE '%词%'`。两条路径都保证：
-        只取含资源链接的消息、主题词命中优先、命中词数多的优先。
+        仅在旧库尚未 `build_fts`（`not fts_ready()`）时才回退 `LIKE`，锁冲突/中断等
+        运行期错误绝不触发全表 LIKE 扫描。
         """
         terms = query_terms(kw)[:6]
         if not any(terms):
@@ -455,8 +513,7 @@ class TgIndex:
         subjects = list(query_info(kw).required) or terms
         if self.fts_ready():
             rows = self._search_fts(terms, subjects, limit)
-            if rows is not None:
-                return rows
+            return rows if rows is not None else []
         return self._search_like(terms, subjects, limit)
 
     def _search_fts(self, terms: list[str], subjects: list[str], limit: int) -> list[dict] | None:
@@ -465,7 +522,47 @@ class TgIndex:
     def _search_like(self, terms: list[str], subjects: list[str], limit: int) -> list[dict]:
         return _search.search_like(self.conn, terms, subjects, limit)
 
-    def stats(self) -> dict:
+    def message_count(self) -> int:
+        """快速返回消息总数：优先走 O(channels) 聚合，无缓存统计时回退覆盖索引计数。"""
+        row = self.conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(msg_count), 0) FROM tg_channels"
+        ).fetchone()
+        if row and row[0] > 0 and row[1] > 0:
+            return int(row[1])
+        return int(self.conn.execute("SELECT COUNT(*) FROM tg_messages").fetchone()[0])
+
+    def stats(self, *, fast: bool = False) -> dict:
+        """汇总索引覆盖统计。
+
+        `fast=True` 时走 O(channels) 的 `tg_channels` 聚合（毫秒级，避免对 15GB
+        `tg_messages` 做全表扫描）；若 `tg_channels` 尚未填充完整计数则自动回退精确查询。
+        """
+        if fast:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(msg_count), 0),"
+                "       COALESCE(SUM(link_count), 0),"
+                "       COUNT(CASE WHEN msg_count > 0 THEN 1 END),"
+                "       MAX(last_crawl),"
+                "       COUNT(*),"
+                "       COALESCE(SUM(CASE WHEN link_count IS NULL AND msg_count > 0 THEN 1 ELSE 0 END), 0)"
+                " FROM tg_channels"
+            ).fetchone()
+            if row and row[4] > 0 and row[5] == 0:
+                return {
+                    "messages": int(row[0] or 0),
+                    "messages_with_links": int(row[1] or 0),
+                    "channels_indexed": int(row[2] or 0),
+                    "db": str(self.path),
+                    "last_crawl": row[3],
+                }
+            if row and row[4] == 0 and self.is_empty():
+                return {
+                    "messages": 0,
+                    "messages_with_links": 0,
+                    "channels_indexed": 0,
+                    "db": str(self.path),
+                    "last_crawl": None,
+                }
         total = self.conn.execute("SELECT COUNT(*) FROM tg_messages").fetchone()[0]
         with_links = self.conn.execute(
             "SELECT COUNT(*) FROM tg_messages WHERE links != '[]'"
@@ -497,4 +594,4 @@ class TgIndex:
         self.conn.close()
 
 
-__all__ = ["DEFAULT_DB", "TgIndex", "_KEEP"]
+__all__ = ["DEFAULT_DB", "TgIndex"]

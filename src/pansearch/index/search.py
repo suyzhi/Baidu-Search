@@ -8,8 +8,11 @@ import sqlite3
 import time
 import unicodedata
 
+from ..core.logging import get_logger
 from ..parsing.query import matching_text, term_present
 from .text import match_phrase, ngram_tokens
+
+logger = get_logger(__name__)
 
 _PURE_CJK = re.compile(r"[㐀-鿿]+")
 
@@ -164,8 +167,9 @@ def search_fts(
             tier.sort(key=lambda d: d["posted_at"] or "", reverse=True)
             tier.sort(key=lambda d: -d["bm25"])
             out.extend(tier)
-    except sqlite3.OperationalError:
-        return None
+    except sqlite3.OperationalError as exc:
+        logger.warning("FTS5 检索失败（跳过 LIKE 回退以避免全表扫描）：%s", exc)
+        return []
     return out[:limit]
 
 

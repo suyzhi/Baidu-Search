@@ -120,7 +120,7 @@ sites:
   verticals:
   - general
   search: https://699pic.com/search?q={q}
-  result_re: https://699pic\.com//\d+[a-z0-9_-]+\.[a-z0-9_-]+/[a-z0-9_-]+\.html
+  result_re: https://699pic\.com/[a-z0-9_-]+\.html
   verified: true
   note: probe https://699pic.com/search?q={q} yield=1
 - name: daimajia
@@ -152,7 +152,7 @@ sites:
   verticals:
   - general
   search: https://liuyandong.com/?s={q}
-  result_re: https://liuyandong\.com/+/\d+
+  result_re: https://liuyandong\.com/[a-z0-9_-]+/\d+
   verified: true
   note: probe https://liuyandong.com/?s={q} yield=3
 - name: itmop
@@ -163,12 +163,12 @@ sites:
   result_re: https://m\.itmop\.com/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://m.itmop.com/search/?q={q} yield=1
-- name: news
+- name: readmoo
   domain: news.readmoo.com
   verticals:
   - general
   search: https://news.readmoo.com/?s={q}
-  result_re: https://news\.readmoo\.com/\d+/\d+/\d+/[a-z0
+  result_re: https://news\.readmoo\.com/\d+/\d+/\d+/[a-z0-9_-]+/
   verified: true
   note: probe https://news.readmoo.com/?s={q} yield=5
 - name: salttiger
@@ -176,7 +176,7 @@ sites:
   verticals:
   - general
   search: https://salttiger.com/?s={q}
-  result_re: https://salttiger\.com/+/\d+
+  result_re: https://salttiger\.com/[a-z0-9_-]+/\d+
   verified: true
   note: probe https://salttiger.com/?s={q} yield=10
 - name: segmentfault
@@ -267,12 +267,12 @@ sites:
   result_re: https://www\.ghxi\.com/[a-z0-9_-]+\.html
   verified: true
   note: probe https://www.ghxi.com/?s={q} yield=8
-- name: www
+- name: gutenberg
   domain: www.gutenberg.org
   verticals:
   - general
   search: https://www.gutenberg.org/ebooks/search/?query={q}
-  result_re: https://www\.gutenberg\.org/+/[a-z
+  result_re: https://www\.gutenberg\.org/ebooks/\d+
   verified: true
   note: probe https://www.gutenberg.org/ebooks/search/?query={q} yield=10
 - name: mairuan
@@ -315,7 +315,7 @@ sites:
   result_re: https://www\.ns211\.com/\d+\.html
   verified: true
   note: probe https://www.ns211.com/?s={q} yield=2
-- name: www
+- name: pdfzj
   domain: www.pdfzj.com
   verticals:
   - general
@@ -371,7 +371,7 @@ sites:
   result_re: https://www\.xzji\.com/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://www.xzji.com/search/?q={q} yield=4
-- name: zjnav
+- name: zjnav-cc
   domain: www.zjnav.cc
   verticals:
   - general
@@ -392,7 +392,7 @@ sites:
   verticals:
   - general
   search: https://yingheapk.com/?s={q}
-  result_re: https://yingheapk\.com/\d+\-+/
+  result_re: https://yingheapk\.com/\d+\-[a-z0-9_-]+/
   verified: true
   note: probe https://yingheapk.com/?s={q} yield=8
 - name: 4mf

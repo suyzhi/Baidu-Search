@@ -221,9 +221,8 @@ yourswallpapars
 yzjzy
 zhishangguan
 zuimeibizhi
-# 垂直领域: ebook（12 个）
+# 垂直领域: ebook（11 个）
 bookcn
-booksrealm
 coursestogether
 dedao2019
 elibrarycard
@@ -234,7 +233,7 @@ readingclubus
 sharebooks4you
 trantor_library
 zslrbooks
-# 垂直领域: general（119 个）
+# 垂直领域: general（118 个）
 abskoop
 aiqing
 allmist
@@ -243,7 +242,6 @@ appmew
 appssweepstakesnews
 atreehole
 awesomediygod
-baiduclouddisk
 baipiaou
 bakadog
 bluebird_channel
@@ -354,24 +352,19 @@ zhihu_bazaar
 zxysxnone
 zyfxlnn
 zygs123
-# 垂直领域: movie（22 个）
-aliyun_4k_movies
+# 垂直领域: movie（17 个）
 animercn
-d_wusun
 dmhy_org
 filmnewsontg
 guo_man
 kfcfoodcourt
 lihaicloud
-lsp115
 macau_movie
 odysseyplus
 plus_movie_best
 popmusichistory
-quark_movies
 quark_tv
 remux4kfilm
-sharealiyun
 ystvapp
 yszylm
 yxhmd
@@ -421,8 +414,6 @@ aliyungaoqingshipin
 # 垂直领域: ebook（2 个）
 pdf_001
 tongtiange
-# 垂直领域: movie（1 个）
-dianying4K
 # 垂直领域: software（4 个）
 SharedResources
 TVbox888
@@ -498,12 +489,11 @@ kmfccc
 RiNGNiR
 # 垂直领域: movie（1 个）
 shieldtvpro2019
-# 垂直领域: software（5 个）
+# 垂直领域: software（4 个）
 FuckCJMarketing
 ZaiHuaPd
 elecV2
 useless_project_ideas
-zaihuapd
 
 # ---- 由 pansearch channels harvest 自动采收（已做价值校验）----
 # 垂直领域: academic（1 个）

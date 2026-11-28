@@ -281,3 +281,319 @@ def test_default_channel_list_exists_and_is_big():
     assert len(channels) >= 80, "内置 TG 频道清单不应少于 80 个"
     assert "Netdisk_Movies" in channels
     assert all(not c.startswith("@") for c in channels)
+
+
+def test_default_channel_file_has_no_raw_case_duplicates():
+    """config/tg_channels.txt 原文自身也不应残留大小写重复行。"""
+    from pansearch.index.parser import DEFAULT_CHANNELS_FILE
+
+    raw_names = [
+        line.split("#", 1)[0].strip().lstrip("@")
+        for line in DEFAULT_CHANNELS_FILE.read_text(encoding="utf-8").splitlines()
+    ]
+    raw_names = [n for n in raw_names if n]
+    assert len({n.lower() for n in raw_names}) == len(raw_names)
+
+
+# ---------------------------------------------------------------- 只读模式、并发、统计与健壮性
+def test_read_only_missing_db_raises_file_not_found(tmp_path):
+    import pytest
+
+    missing = tmp_path / "nested" / "nope.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        TgIndex(missing, read_only=True)
+    assert not missing.parent.exists(), "read_only=True 缺失库时不该建目录或建文件"
+
+
+def test_read_only_skips_ddl_and_reads_under_concurrent_writer(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    db = tmp_path / "ro.sqlite3"
+    with TgIndex(db) as writer:
+        writer.upsert(parse_channel_page(PAGE, "Netdisk_Movies"))
+        writer.mark_channel("Netdisk_Movies", newest=5094, oldest=5092)
+
+        # 另一个连接持有未提交写事务（BEGIN IMMEDIATE），只读连接必须零 DDL、不阻塞
+        writer.conn.execute("BEGIN IMMEDIATE")
+        writer.conn.execute(
+            "INSERT INTO tg_meta(key, value) VALUES ('lock_test', '1')"
+        )
+        try:
+            with TgIndex(db, read_only=True) as ro:
+                assert ro.read_only is True
+                assert ro.fts_ready() is True
+                rows = ro.search("沙丘")
+                assert len(rows) == 1 and rows[0]["msg_id"] == 5094
+                assert ro.stats(fast=True)["messages"] == 3
+                with pytest.raises(sqlite3.OperationalError):
+                    ro.conn.execute("INSERT INTO tg_meta(key, value) VALUES ('x', 'y')")
+                ro.interrupt()
+        finally:
+            writer.conn.commit()
+
+
+def test_stats_fast_uses_tg_channels_and_falls_back_when_incomplete(tmp_path):
+    with TgIndex(tmp_path / "fast.sqlite3") as idx:
+        assert idx.stats(fast=True)["messages"] == 0
+        idx.upsert(parse_channel_page(PAGE, "Netdisk_Movies"))
+        # tg_channels 尚未写时自动回退精确计数
+        assert idx.stats(fast=True)["messages"] == 3
+        idx.mark_channel("Netdisk_Movies", newest=5094, oldest=5092)
+        fast = idx.stats(fast=True)
+        exact = idx.stats(fast=False)
+        assert fast["messages"] == exact["messages"] == 3
+        assert fast["messages_with_links"] == exact["messages_with_links"] == 2
+        assert fast["channels_indexed"] == exact["channels_indexed"] == 1
+
+
+def test_upsert_counted_tracks_link_delta_on_message_edits(tmp_path):
+    with TgIndex(tmp_path / "delta.sqlite3") as idx:
+        m1 = TgMessage("ch", 1, None, "无链接消息", [])
+        m2 = TgMessage("ch", 2, None, "有链接消息", [{"url": "https://pan.quark.cn/s/a1", "pwd": None}])
+        added = idx.upsert_counted([m1, m2])
+        assert added == (2, 1)
+        idx.mark_channel("ch", newest=2, oldest=1, added=added)
+
+        # 编辑已有无链接消息 -> 补上链接：new=0, delta_links=+1
+        edit_add = idx.upsert_counted([
+            TgMessage("ch", 1, None, "补了链接", [{"url": "https://pan.quark.cn/s/a2", "pwd": None}])
+        ])
+        assert edit_add == (0, 1)
+        idx.mark_channel("ch", newest=2, oldest=1, added=edit_add)
+        assert idx.channel_state()["ch"]["link_count"] == 2
+
+        # 编辑已有含链接消息 -> 删掉链接：new=0, delta_links=-1
+        edit_del = idx.upsert_counted([TgMessage("ch", 2, None, "链接被删", [])])
+        assert edit_del == (0, -1)
+        idx.mark_channel("ch", newest=2, oldest=1, added=edit_del)
+        assert idx.channel_state()["ch"]["link_count"] == 1
+
+
+def test_normalize_channel_keys_is_guarded_after_first_pass(tmp_path):
+    with TgIndex(tmp_path / "norm.sqlite3") as idx:
+        idx.upsert([TgMessage("ch", 1, None, "hi", [])])
+        idx.mark_channel("ch", 1, 1)
+        assert idx.normalize_channel_keys(["ch"]) == 0
+        # 直接塞入一个未记录在 tg_channels 里的旧大小写行，验证守卫确实跳过了全表扫描
+        idx.conn.execute(
+            "INSERT INTO tg_messages (channel, msg_id, text, links, indexed_at)"
+            " VALUES ('CH', 99, 'x', '[]', 0)"
+        )
+        idx.conn.commit()
+        assert idx.normalize_channel_keys(["ch"]) == 0
+        # 清单变更或 force=True 时立即触发归并
+        assert idx.normalize_channel_keys(["ch"], force=True) == 1
+
+
+def test_search_fts_operational_error_logs_warning_without_like_fallback(tmp_path, monkeypatch, caplog):
+    import logging
+    import sqlite3
+
+    import pytest
+
+    from pansearch.index import search as idx_search
+
+    with TgIndex(tmp_path / "err.sqlite3") as idx:
+        idx.upsert(parse_channel_page(PAGE, "Netdisk_Movies"))
+
+        class _LockedConn:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(idx, "_search_like", lambda *a: pytest.fail("锁错误绝不能回退 LIKE"))
+        monkeypatch.setattr(
+            idx, "_search_fts",
+            lambda terms, subjects, limit: idx_search.search_fts(_LockedConn(), terms, subjects, limit),
+        )
+        with caplog.at_level(logging.WARNING, logger="pansearch"):
+            assert idx.search("沙丘") == []
+        assert "database is locked" in caplog.text
+
+
+def test_term_idf_is_thread_safe_and_isolated_across_dbs(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pansearch.index import text as idx_text
+
+    db1 = tmp_path / "db1.sqlite3"
+    db2 = tmp_path / "db2.sqlite3"
+    with TgIndex(db1) as i1, TgIndex(db2) as i2:
+        # db1: "沙丘" 在 10 条里只出现 1 次（高 IDF）
+        i1.upsert([
+            TgMessage("c", 1, None, "沙丘 4K", [{"url": "https://pan.quark.cn/s/a1", "pwd": None}]),
+            *[
+                TgMessage("c", k, None, f"其他资源 {k}", [{"url": f"https://pan.quark.cn/s/b{k}", "pwd": None}])
+                for k in range(2, 11)
+            ],
+        ])
+        # db2: "沙丘" 在 10 条里每条都出现（低 IDF）
+        i2.upsert([
+            TgMessage("c", k, None, f"沙丘 合集 {k}", [{"url": f"https://pan.quark.cn/s/c{k}", "pwd": None}])
+            for k in range(1, 11)
+        ])
+
+    idx_text.reset_cache()
+    try:
+        def query_pair(n: int):
+            p = db1 if n % 2 == 0 else db2
+            return (n % 2, idx_text.term_idf("沙丘", path=p))
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(query_pair, range(40)))
+
+        v1 = {val for tag, val in results if tag == 0}
+        v2 = {val for tag, val in results if tag == 1}
+        assert len(v1) == 1 and len(v2) == 1
+        idf1, idf2 = next(iter(v1)), next(iter(v2))
+        assert idf1 is not None and idf2 is not None
+        assert idf1 > idf2
+    finally:
+        idx_text.reset_cache()
+
+
+def test_rows_to_hits_public_helper_and_clean_store_exports():
+    from pansearch.index import parser as idx_parser
+    from pansearch.index import store as idx_store
+
+    assert all(not name.startswith("_") for name in idx_store.__all__)
+
+    text = (
+        "软件A https://www.aliyundrive.com/s/AAAA "
+        "SolidWorks 教程 https://www.aliyundrive.com/s/BBBB"
+    )
+    rows = [{
+        "channel": "ch",
+        "msg_id": 42,
+        "posted_at": "2026-09-11T10:00:00Z",
+        "text": text,
+        "links": [
+            {"url": "https://www.aliyundrive.com/s/AAAA", "pwd": None},
+            {"url": "https://www.aliyundrive.com/s/BBBB", "pwd": "1234"},
+        ],
+    }]
+    hits = idx_parser.rows_to_hits(rows, "SolidWorks")
+    assert len(hits) == 2
+    assert hits[1].pwd == "1234"
+    assert "SolidWorks" in (hits[1].title or "")
+    assert "SolidWorks" not in (hits[0].title or "")
+    assert hits[0].shared_at is not None and hits[0].shared_at.year == 2026
+
+    custom = idx_parser.rows_to_hits(rows, "SolidWorks", local_title_fn=lambda *a: "CUSTOM")
+    assert all(h.title == "CUSTOM" for h in custom)
+
+
+async def test_crawler_429_retry_after_and_gather_exception_accounting(tmp_path, caplog):
+    import logging
+
+    import httpx
+
+    from pansearch.index import TgCrawler
+
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.02"})
+        return httpx.Response(200, text=PAGE)
+
+    with TgIndex(tmp_path / "crawl.sqlite3") as idx:
+        crawler = TgCrawler(index=idx, pages_delay=0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with caplog.at_level(logging.WARNING, logger="pansearch"):
+                msgs, status = await crawler._page(client, "Netdisk_Movies", None)
+        assert status == "ok" and len(msgs) == 3
+        assert crawler.stats.get("rate_limited") == 1
+        assert crawler._cooldown_until > 0
+        assert "429" in caplog.text
+
+        # gather 里的未捕获异常必须记入 stats["errors"] 并写告警日志
+        class _BoomCrawler(TgCrawler):
+            async def crawl_channel(self, *args, **kwargs):
+                raise RuntimeError("boom-channel")
+
+        boom = _BoomCrawler(index=idx, pages_delay=0)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="pansearch"):
+            stats = await boom.crawl(["Netdisk_Movies"], pages=1)
+        assert stats["errors"] == 1
+        assert "boom-channel" in caplog.text
+
+
+async def test_crawler_bottom_backoff_valuable_and_zero_link_throttle(tmp_path, caplog):
+    import logging
+    import time
+
+    from pansearch.index import (
+        EMPTY_MAX_RETRY_SECONDS,
+        EMPTY_RETRY_SECONDS,
+        TgCrawler,
+        empty_retry_seconds,
+    )
+
+    # 指数退避曲线：1d -> 2d -> 4d -> 7d 封顶
+    assert empty_retry_seconds(2) == 0.0
+    assert empty_retry_seconds(3) == EMPTY_RETRY_SECONDS
+    assert empty_retry_seconds(4) == 2 * EMPTY_RETRY_SECONDS
+    assert empty_retry_seconds(5) == 4 * EMPTY_RETRY_SECONDS
+    assert empty_retry_seconds(6) == EMPTY_MAX_RETRY_SECONDS
+    assert empty_retry_seconds(20) == EMPTY_MAX_RETRY_SECONDS
+
+    with TgIndex(tmp_path / "sched.sqlite3") as idx:
+        # 1) latest crawl 遇到 bottom=True 时不能开幽灵缺口
+        idx.upsert([TgMessage("trunc", 10, None, "old", [{"url": "https://pan.quark.cn/s/x1", "pwd": None}])])
+        idx.mark_channel("trunc", newest=10, oldest=10)
+
+        class _TruncCrawler(TgCrawler):
+            async def _page(self, client, channel, before):
+                if before is None:
+                    return [TgMessage(channel, 20, None, "new", [{"url": "https://pan.quark.cn/s/x2", "pwd": None}])], "ok"
+                return [], "empty"  # 历史被截断，20 之前为空 -> bottom=True
+
+        tc = _TruncCrawler(index=idx, pages_delay=0)
+        await tc.crawl(["trunc"], pages=5)
+        st = idx.channel_state()["trunc"]
+        assert st["gap_hi"] is None and tc.stats.get("gaps_opened", 0) == 0
+        assert tc.stats.get("caught_up") == 1
+
+        # 2) 高产出频道连续空页暂停 -> paused_valuable 计数 + 告警
+        # 3) 长期 0 链频道（msg_count>=500, link_count==0）24h 内抓最新降频跳过
+        now = time.time()
+        idx.conn.execute(
+            "INSERT INTO tg_channels (channel, newest_id, oldest_id, msg_count, last_crawl,"
+            " last_status, link_count, exhausted, empty_streak)"
+            " VALUES ('valuable', 100, 1, 500, ?, 'empty', 200, 0, 3)",
+            (now - 60,),
+        )
+        idx.conn.execute(
+            "INSERT INTO tg_channels (channel, newest_id, oldest_id, msg_count, last_crawl,"
+            " last_status, link_count, exhausted, empty_streak)"
+            " VALUES ('chatty', 600, 1, 600, ?, 'ok', 0, 0, 0)",
+            (now - 3600,),
+        )
+        idx.conn.commit()
+
+        requested: list[str] = []
+
+        class _SpyCrawler(TgCrawler):
+            async def _page(self, client, channel, before):
+                requested.append(channel)
+                return [], "ok"
+
+        spy = _SpyCrawler(index=idx, pages_delay=0)
+        with caplog.at_level(logging.WARNING, logger="pansearch"):
+            stats = await spy.crawl(["valuable", "chatty"], pages=1)
+        assert requested == []
+        assert stats["skipped_empty"] == 1
+        assert stats["paused_valuable"] == 1
+        assert stats["skipped_zero_link"] == 1
+        assert "valuable" in caplog.text
+
+        # 超过 24 小时后，零链频道重新允许抓最新
+        idx.conn.execute("UPDATE tg_channels SET last_crawl = ? WHERE channel = 'chatty'", (now - 90000,))
+        idx.conn.commit()
+        spy2 = _SpyCrawler(index=idx, pages_delay=0)
+        await spy2.crawl(["chatty"], pages=1)
+        assert requested == ["chatty"]

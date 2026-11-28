@@ -54,3 +54,7 @@ class Adapter(ABC):
     async def search(self, kw: str, client: httpx.AsyncClient) -> list[RawHit]:
         """返回该源关于关键词的全部原始命中。"""
         raise NotImplementedError
+
+    async def aclose(self) -> None:
+        """释放适配器持有的资源（如数据库连接）；默认空实现。"""
+        return None

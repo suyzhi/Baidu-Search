@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-web = ["fastapi>=0.111", "uvicorn>=0.30", "jinja2>=3.1"]
+web = ["fastapi>=0.111", "uvicorn>=0.30"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
 # 检索质量增强：简繁归一（OpenCC 纯 Python 实现）。装不上会自动降级为不转换。
 quality = ["opencc-purepy>=1.4"]
@@ -29,5 +29,5 @@ packages = ["src/pansearch"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-pythonpath = ["."]
+pythonpath = ["src", "."]
 testpaths = ["tests"]

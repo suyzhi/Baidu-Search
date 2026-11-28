@@ -139,7 +139,17 @@ async def verify_many(
     skip: set[str] | None = None,
     on_hit=None,
 ) -> HarvestResult:
-    todo = [c for c in dict.fromkeys(channels) if c and c not in (skip or set())]
+    skip_low = {c.lower() for c in (skip or set()) if c}
+    seen_low: set[str] = set()
+    todo: list[str] = []
+    for c in channels:
+        if not c:
+            continue
+        low = c.lower()
+        if low in skip_low or low in seen_low:
+            continue
+        seen_low.add(low)
+        todo.append(c)
     sem = asyncio.Semaphore(concurrency)
     result = HarvestResult()
     async with httpx.AsyncClient(
@@ -159,11 +169,18 @@ async def verify_many(
 
 
 def append_channels(hits: list[ChannelHit], path: str | Path | None = None) -> Path:
-    """把采收结果按垂直领域分组追加到频道清单。"""
+    """把采收结果按垂直领域分组追加到频道清单（大小写无关去重）。"""
     file = Path(path or DEFAULT_CHANNELS_FILE)
     # 必须把 path 传下去，否则读的是默认清单，自定义路径下的重复项不会被跳过
-    existing = set(load_channels(file))
-    fresh = [h for h in hits if h.channel not in existing]
+    existing_low = {c.lower() for c in load_channels(file)}
+    seen_low: set[str] = set()
+    fresh: list[ChannelHit] = []
+    for h in hits:
+        low = h.channel.lower()
+        if low in existing_low or low in seen_low:
+            continue
+        seen_low.add(low)
+        fresh.append(h)
     if not fresh:
         return file
     lines: list[str] = []
@@ -180,11 +197,12 @@ def append_channels(hits: list[ChannelHit], path: str | Path | None = None) -> P
 
 
 def load_candidate_file(path: str | Path) -> list[str]:
-    """从文本文件读候选频道名（支持 # 注释，兼容 t.me/xxx 形式）。"""
+    """从文本文件读候选频道名（支持 # 注释，兼容 t.me/xxx 形式，大小写无关去重）。"""
     file = Path(path)
     if not file.exists():
         return []
     out: list[str] = []
+    seen_low: set[str] = set()
     for raw in file.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -199,8 +217,11 @@ def load_candidate_file(path: str | Path) -> list[str]:
         # ivsky_pan / shareMovies 这类名字里恰好以这些字母开头的真频道。
         if name in ("joinchat", "addstickers", "share", "iv", "c", "s"):
             continue
-        out.append(name)
-    return list(dict.fromkeys(out))
+        low = name.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            out.append(name)
+    return out
 
 
 __all__ = [

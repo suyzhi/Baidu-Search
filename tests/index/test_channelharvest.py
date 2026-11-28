@@ -165,3 +165,39 @@ def test_harvest_result_by_vertical():
         ch.ChannelHit("c", 1, "movie"),
     ])
     assert result.by_vertical == {"ebook": 2, "movie": 1}
+
+
+def test_harvest_dedup_is_case_insensitive(tmp_path):
+    target = tmp_path / "tg_channels.txt"
+    target.write_text("Quark_Movies\n", encoding="utf-8")
+    ch.append_channels(
+        [
+            ch.ChannelHit("quark_movies", 5, "movie"),
+            ch.ChannelHit("ZaiHuaPd", 3, "software"),
+            ch.ChannelHit("zaihuapd", 3, "software"),
+        ],
+        target,
+    )
+    lines = [l for l in target.read_text(encoding="utf-8").splitlines() if l and not l.startswith("#")]
+    assert lines == ["Quark_Movies", "ZaiHuaPd"]
+
+    cand = tmp_path / "cands.txt"
+    cand.write_text("AlphaChan\nalphachan\nhttps://t.me/BetaChan\n@betachan\n", encoding="utf-8")
+    assert ch.load_candidate_file(cand) == ["AlphaChan", "BetaChan"]
+
+
+async def test_verify_many_dedupes_and_skips_case_insensitively(monkeypatch):
+    seen: list[str] = []
+
+    async def fake_verify(client, sem, channel, min_links=1, max_pages=3):
+        seen.append(channel)
+        return ch.ChannelHit(channel=channel, links=2, vertical="movie")
+
+    monkeypatch.setattr(ch, "verify_channel", fake_verify)
+    res = await ch.verify_many(
+        ["Quark_Movies", "NewChan", "newchan", "Other"],
+        skip={"quark_movies"},
+    )
+    assert seen == ["NewChan", "Other"]
+    assert res.checked == 2
+    assert [h.channel for h in res.kept] == ["NewChan", "Other"]

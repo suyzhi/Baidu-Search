@@ -62,8 +62,9 @@ _SKIP_PATH = (
     # 插件/模板目录
     "/plugin/", "/plugins/", "/template/", "/themes/", "/engine/",
 )
-# 像内容详情页的路径：数字 ID、.html 结尾、常见栏目、或 WP 风格 slug（多段连字符）
-_DETAIL_RE = re.compile(r'href="(?:https?://[^/"]+)?(/[^"#?]{3,})"')
+# 像内容详情页的路径：数字 ID、.html 结尾、常见栏目、或 WP 风格 slug（多段连字符）；
+# 用 (?!//) 排除协议相对链接 href="//other.host/123.html"，避免生成 https://host//... 畸形正则。
+_DETAIL_RE = re.compile(r'href="(?:https?://[^/"]+)?((?!//)/[^"#?]{3,})"')
 # WordPress 风格 slug，允许一层栏目前缀：
 #   /amazound-ppg-storm-for-kontakt/   （无前缀）
 #   /comic/santi-huanchuangweilai      （/comic 前缀）—— 之前只认单段，漏掉一大批站
@@ -123,6 +124,8 @@ def _path_shape(path: str) -> str | None:
     所以用占位符，最后统一还原。
     """
     low = path.lower().split("?")[0].split("#")[0]
+    if "//" in low or "/+/" in low or "-+/" in low:
+        return None
     if any(bad in low for bad in _SKIP_PATH):
         return None
 
@@ -153,7 +156,21 @@ def _path_shape(path: str) -> str | None:
             out.append("[a-z0-9_-]+")
         else:
             out.append(re.escape(ch))
-    return "".join(out) + ext
+    shape = "".join(out) + ext
+    if (
+        not shape
+        or "//" in shape
+        or "/+/" in shape
+        or r"/\+/" in shape
+        or r"\-\+/" in shape
+        or re.search(r"(?<!\\)\+{2,}", shape)
+    ):
+        return None
+    try:
+        re.compile(shape)
+    except re.error:
+        return None
+    return shape
 
 
 def _detail_likeness(shape: str) -> int:
@@ -319,7 +336,6 @@ def extract_detail_urls(html: str, result_re: str, base: str = "") -> list[str]:
 __all__ = [
     "PROBE_TERMS",
     "SEARCH_PATTERNS",
-    "_path_shape",
     "count_result_links",
     "count_share_links",
     "derive_result_candidates",

@@ -109,6 +109,8 @@ class VerifyResult(BaseModel):
     note: str | None = None
     # 验活接口顺带返回的**真实资源名**（阿里/115/天翼 都会给），用于补全标题
     title_hint: str | None = None
+    # 验活接口顺带返回的资源大小提示（可选）
+    size_hint: str | None = None
     # 提取码是否被接口**真正校验**过。
     # 百度 share/verify 与 115 receive_code 会校验；夸克/阿里/天翼的接口不校验提取码，
     # 所以不能用"码已验证"来宣称它们可用。
@@ -141,6 +143,8 @@ class Resource(BaseModel):
     rrf: float = 0.0
     verify: VerifyResult | None = None
     score: float = 0.0
+    work_group: str | None = None
+    group_size: int = 1
 
     @property
     def status(self) -> Status:
@@ -182,7 +186,7 @@ class Resource(BaseModel):
         if self.pan_type is PanType.BAIDU and self.surl:
             base = f"https://pan.baidu.com/s/{self.surl}"
             return f"{base} 提取码: {self.pwd}" if self.pwd else base
-        return self.url
+        return f"{self.url} 提取码: {self.pwd}" if self.pwd else self.url
 
     def to_row(self) -> dict:
         return {

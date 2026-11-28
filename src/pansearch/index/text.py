@@ -19,11 +19,21 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+import threading
+from pathlib import Path
 
-from ..core.config import CACHE_DIR
+from ..core.config import CACHE_DIR, tg_index_db_path
 from ..parsing.query import normalize_text
 
 DEFAULT_DB = CACHE_DIR / "tg_index.sqlite3"
+_INITIAL_DEFAULT_DB = DEFAULT_DB
+
+
+def _default_db() -> Path:
+    if DEFAULT_DB != _INITIAL_DEFAULT_DB:
+        return Path(DEFAULT_DB)
+    return tg_index_db_path()
+
 
 # 参与 bigram 展开的字符：CJK 统一表意文字 + 日文假名 + 韩文
 _CJK = r"\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af"
@@ -78,29 +88,15 @@ def match_phrase(term: str) -> str | None:
     return '"' + " ".join(toks) + '"'
 
 
-# ---------------------------------------------------------------- IDF
+# ---------------------------------------------------------------- IDF（线程安全 + 按路径隔离）
+_lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 _conn_path: str | None = None
-_idf_cache: dict[str, float] = {}
+_idf_cache: dict[tuple[str, str], float] = {}
 _docs: int | None = None
 
 
-def _connection(path) -> sqlite3.Connection | None:
-    global _conn, _conn_path
-    target = str(path or DEFAULT_DB)
-    if _conn is not None and _conn_path == target:
-        return _conn
-    try:
-        conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, check_same_thread=False)
-        conn.execute("SELECT 1 FROM tg_vocab LIMIT 1")
-    except sqlite3.Error:
-        return None
-    _conn, _conn_path = conn, target
-    return conn
-
-
-def reset_cache() -> None:
-    """索引重建后清掉 IDF 缓存（测试/CLI 用）。"""
+def _close_conn_locked() -> None:
     global _conn, _conn_path, _docs
     if _conn is not None:
         try:
@@ -109,17 +105,64 @@ def reset_cache() -> None:
             pass
     _conn = _conn_path = None
     _docs = None
-    _idf_cache.clear()
 
 
-def _total_docs(conn: sqlite3.Connection) -> int:
+def _connection_locked(target: str) -> sqlite3.Connection | None:
+    global _conn, _conn_path, _docs
+    if _conn is not None and _conn_path == target:
+        return _conn
+    _close_conn_locked()
+    db_path = Path(target)
+    if not db_path.exists():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            f"{db_path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            check_same_thread=False,
+        )
+        conn.execute("SELECT 1 FROM tg_vocab LIMIT 1")
+    except sqlite3.Error:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        return None
+    _conn, _conn_path, _docs = conn, target, None
+    return conn
+
+
+def _connection(path) -> sqlite3.Connection | None:
+    target = str(Path(path).resolve()) if path is not None else str(_default_db().resolve())
+    with _lock:
+        return _connection_locked(target)
+
+
+def reset_cache() -> None:
+    """索引重建或切换 DB 后清掉 IDF 缓存与只读连接（线程安全）。"""
+    with _lock:
+        _close_conn_locked()
+        _idf_cache.clear()
+
+
+def _total_docs_locked(conn: sqlite3.Connection) -> int:
     global _docs
     if _docs is None:
         try:
-            _docs = int(conn.execute("SELECT COUNT(*) FROM tg_fts").fetchone()[0])
+            _docs = int(conn.execute("SELECT COUNT(*) FROM tg_fts_docsize").fetchone()[0])
         except sqlite3.Error:
-            _docs = 0
+            try:
+                _docs = int(conn.execute("SELECT COUNT(*) FROM tg_fts").fetchone()[0])
+            except sqlite3.Error:
+                _docs = 0
     return _docs
+
+
+def _total_docs(conn: sqlite3.Connection) -> int:
+    with _lock:
+        return _total_docs_locked(conn)
 
 
 def term_idf(term: str, path=None) -> float | None:
@@ -128,28 +171,32 @@ def term_idf(term: str, path=None) -> float | None:
     BM25 的 IDF：ln(1 + (N - df + 0.5) / (df + 0.5))。
     多字词取各 bigram 里**最大**的 IDF（最稀有的那个 bigram 最能代表它）。
     """
-    key = term.casefold()
-    if key in _idf_cache:
-        return _idf_cache[key]
-    conn = _connection(path)
-    if conn is None:
-        return None
+    target_path = Path(path) if path is not None else _default_db()
+    target = str(target_path.resolve())
+    cache_key = (target, term.casefold())
     toks = ngram_tokens(term)
     if not toks:
         return None
-    n = _total_docs(conn)
-    if n <= 0:
-        return None
-    best = 0.0
-    for t in toks:
-        try:
-            row = conn.execute("SELECT doc FROM tg_vocab WHERE term = ?", (t,)).fetchone()
-        except sqlite3.Error:
+    with _lock:
+        cached = _idf_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        conn = _connection_locked(target)
+        if conn is None:
             return None
-        df = int(row[0]) if row else 0
-        best = max(best, math.log(1.0 + (n - df + 0.5) / (df + 0.5)))
-    _idf_cache[key] = best
-    return best
+        n = _total_docs_locked(conn)
+        if n <= 0:
+            return None
+        best = 0.0
+        for t in toks:
+            try:
+                row = conn.execute("SELECT doc FROM tg_vocab WHERE term = ?", (t,)).fetchone()
+            except sqlite3.Error:
+                return None
+            df = int(row[0]) if row else 0
+            best = max(best, math.log(1.0 + (n - df + 0.5) / (df + 0.5)))
+        _idf_cache[cache_key] = best
+        return best
 
 
 __all__ = [

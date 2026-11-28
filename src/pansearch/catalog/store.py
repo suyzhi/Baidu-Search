@@ -8,16 +8,54 @@ from pathlib import Path
 
 import yaml
 
-from ..core.config import CONFIG_DIR
+from ..core.config import CONFIG_DIR, config_dir
 from ..parsing.normalize import safe_hostname
 
 CATALOG_PATH = CONFIG_DIR / "sites.yaml"
+_INITIAL_CATALOG_PATH = CATALOG_PATH
+
+# 常见二级公共后缀：推导简短站点名时整段剥离，避免把 example.com.cn 算成 "com"
+_MULTI_TLDS = frozenset({
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "co.jp", "ne.jp", "or.jp",
+    "com.tw", "org.tw", "edu.tw",
+    "com.hk", "org.hk", "edu.hk",
+    "com.au", "net.au", "org.au",
+    "co.kr", "com.sg", "com.br", "co.nz",
+})
 
 # 垂直领域标签
 VERTICALS: tuple[str, ...] = (
     "movie", "tv", "anime", "music", "ebook", "course", "software",
     "game", "design", "academic", "comic", "audio-tool", "general",
 )
+
+
+def _default_catalog_path() -> Path:
+    if CATALOG_PATH != _INITIAL_CATALOG_PATH:
+        return Path(CATALOG_PATH)
+    return config_dir() / "sites.yaml"
+
+
+def derive_site_name(domain: str) -> str:
+    """从域名推导简短站点名（正确处理 www./m. 前缀与 .com.cn/.co.uk 等多段后缀）。"""
+    host = str(domain or "").strip().lower()
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0].split(":", 1)[0].strip(".")
+    if not host:
+        return ""
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 1:
+        return host
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _MULTI_TLDS:
+        base = parts[:-2]
+    else:
+        base = parts[:-1]
+    while len(base) > 1 and base[0] in ("www", "m"):
+        base = base[1:]
+    return base[-1] if base else host
 
 
 @dataclass
@@ -36,12 +74,7 @@ class SiteEntry:
 
     @property
     def link_yield(self) -> int:
-        """探测时实测到的"详情页链接产出"（写在 note 里，如 "yield=16"）。
-
-        站点选择要靠它排序：目录从 20 个站扩到 50 多个之后，如果只按文件顺序取
-        前 N 个，新增的通用站会把垂直站挤出去 —— 实测「Omnisphere」的百度链
-        因此从 17 条掉到 5 条。
-        """
+        """探测时实测到的"详情页链接产出"（写在 note 里，如 "yield=16"）。"""
         m = re.search(r"yield=(\d+)", self.note or "")
         return int(m.group(1)) if m else 0
 
@@ -68,7 +101,7 @@ class SiteEntry:
             # 连续失败后 disabled() 返回 {""}，永远匹配不到任何真实站点。
             domain = safe_hostname(search) or ""
         return cls(
-            name=str(d.get("name") or domain or ""),
+            name=str(d.get("name") or derive_site_name(domain) or domain or ""),
             domain=domain,
             search=search,
             result_re=str(d.get("result_re") or ""),
@@ -78,8 +111,32 @@ class SiteEntry:
         )
 
 
+def validate_entry(entry: SiteEntry) -> list[str]:
+    """校验单条资源站目录记录，返回错误列表（空列表表示合法）。"""
+    errors: list[str] = []
+    label = entry.domain or entry.name or "(unnamed)"
+    if not entry.host:
+        errors.append(f"{label}: 缺少 domain")
+    if entry.verified and not entry.search:
+        errors.append(f"{label}: verified 条目缺少 search 模板")
+    if entry.search and "{q}" not in entry.search:
+        errors.append(f"{label}: search 模板缺少 {{q}} 占位符: {entry.search!r}")
+    if entry.verified and not entry.result_re:
+        errors.append(f"{label}: verified 条目缺少 result_re")
+    if entry.result_re:
+        try:
+            re.compile(entry.result_re)
+        except re.error as exc:
+            errors.append(f"{label}: result_re 正则编译失败 ({exc}): {entry.result_re!r}")
+        else:
+            path_part = re.sub(r"^https?://[^/]+", "", entry.result_re)
+            if "//" in path_part or "/+/" in path_part or r"\-+/" in path_part:
+                errors.append(f"{label}: result_re 含畸形路径模式: {entry.result_re!r}")
+    return errors
+
+
 def load_catalog(path: str | Path | None = None) -> list[SiteEntry]:
-    file = Path(path or CATALOG_PATH)
+    file = Path(path) if path is not None else _default_catalog_path()
     if not file.exists():
         return []
     data = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
@@ -87,7 +144,13 @@ def load_catalog(path: str | Path | None = None) -> list[SiteEntry]:
 
 
 def save_catalog(sites: list[SiteEntry], path: str | Path | None = None) -> Path:
-    file = Path(path or CATALOG_PATH)
+    errors: list[str] = []
+    for entry in sites:
+        errors.extend(validate_entry(entry))
+    if errors:
+        raise ValueError("资源站目录校验失败：" + "; ".join(errors))
+
+    file = Path(path) if path is not None else _default_catalog_path()
     payload = {
         "sites": [s.to_dict() for s in sorted(sites, key=lambda x: (x.verticals[:1], x.domain))],
     }
@@ -100,4 +163,12 @@ def save_catalog(sites: list[SiteEntry], path: str | Path | None = None) -> Path
     return file
 
 
-__all__ = ["CATALOG_PATH", "VERTICALS", "SiteEntry", "load_catalog", "save_catalog"]
+__all__ = [
+    "CATALOG_PATH",
+    "VERTICALS",
+    "SiteEntry",
+    "derive_site_name",
+    "load_catalog",
+    "save_catalog",
+    "validate_entry",
+]

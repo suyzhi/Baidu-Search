@@ -204,4 +204,4 @@ async def probe_many(
         return list(await asyncio.gather(*(one(d) for d in domains)))
 
 
-__all__ = ["UA", "ProbeResult", "_measure_link_yield", "probe_domain", "probe_many"]
+__all__ = ["UA", "ProbeResult", "probe_domain", "probe_many"]

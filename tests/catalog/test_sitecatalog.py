@@ -156,8 +156,21 @@ def test_catalog_missing_file_is_empty(tmp_path):
 
 
 def test_shipped_catalog_entries_are_usable():
-    """仓库自带的目录里，verified 的条目必须同时有 search 和 result_re。"""
-    for entry in load_catalog():
+    """仓库自带的目录里，所有条目必须通过校验（正则可编译、含 {q}、无畸形路径、名称与域名不重复）。"""
+    import re
+
+    from pansearch.catalog import validate_entry
+
+    entries = load_catalog()
+    assert entries
+    names = [e.name for e in entries]
+    domains = [e.host for e in entries]
+    assert len(names) == len(set(names)), f"目录存在重复 name: {names}"
+    assert len(domains) == len(set(domains)), f"目录存在重复 domain: {domains}"
+    for entry in entries:
+        assert validate_entry(entry) == [], f"{entry.domain}: {validate_entry(entry)}"
+        if entry.result_re:
+            re.compile(entry.result_re)
         if entry.verified:
             assert entry.search and "{q}" in entry.search, entry.domain
             assert entry.result_re, entry.domain
@@ -415,3 +428,169 @@ async def test_measure_yield_unescapes_base_for_relative_hrefs():
     assert yield_ > 0, "相对 href + 转义过的 base 必须也能抓到详情页"
     assert all("\\" not in u for u in seen), f"请求 URL 里不该有反斜杠: {seen[:2]}"
     assert all(u.startswith("https://share.dmhy.org/") for u in seen), seen[:2]
+
+
+# ---------------------------------------------------------------- SiteHealth 并发 / 冷却 / last_ok_at
+def test_site_health_wal_busy_timeout_empty_domain_and_clear(tmp_path):
+    with SiteHealth(tmp_path / "h.sqlite3") as health:
+        mode = str(health.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        assert mode == "wal"
+        assert health.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+
+        health.record("", 5)
+        health.record("   ", 0, "timeout")
+        assert health.stats() == []
+
+        health.record("a.example", 3)
+        assert health.clear() == 1
+        assert health.stats() == []
+
+
+def test_site_health_preserves_last_ok_at_and_exponential_cooldown_recovery(tmp_path):
+    from pansearch.catalog import COOLDOWN_BASE_SECONDS, COOLDOWN_MAX_SECONDS, cooldown_seconds
+
+    assert cooldown_seconds(5) == 0.0
+    assert cooldown_seconds(6) == COOLDOWN_BASE_SECONDS
+    assert cooldown_seconds(7) == 2 * COOLDOWN_BASE_SECONDS
+    assert cooldown_seconds(8) == 4 * COOLDOWN_BASE_SECONDS
+    assert cooldown_seconds(20) == COOLDOWN_MAX_SECONDS
+
+    t0 = 1_800_000_000.0
+    with SiteHealth(tmp_path / "h.sqlite3") as health:
+        health.record("ok.example", 5, now=t0)
+        # 0 命中不能清空历史 last_ok_at，且累加 zero_streak
+        health.record("ok.example", 0, now=t0 + 60)
+        health.record("ok.example", 0, now=t0 + 120)
+        rec = health.records()["ok.example"]
+        assert rec["last_ok_at"] == pytest.approx(t0)
+        assert rec["zero_streak"] == 2
+
+        # 连续 6 次失败进入 1 小时冷却；last_ok_at 仍保留
+        for i in range(6):
+            health.record("ok.example", 0, "http:502", now=t0 + 200 + i)
+        rec = health.records()["ok.example"]
+        assert rec["last_ok_at"] == pytest.approx(t0)
+        assert rec["fails"] == 6
+        assert rec["cooldown_until"] == pytest.approx(t0 + 205 + COOLDOWN_BASE_SECONDS)
+        assert "ok.example" in health.disabled(now=t0 + 205 + 100)
+
+        # 冷却到期自动半开恢复（不再被 disabled 屏蔽）
+        assert "ok.example" not in health.disabled(now=t0 + 205 + COOLDOWN_BASE_SECONDS + 1)
+
+        # 半开重试再次失败 -> fails=7, 冷却升至 2 小时
+        t_retry = t0 + 205 + COOLDOWN_BASE_SECONDS + 10
+        health.record("ok.example", 0, "timeout", now=t_retry)
+        rec2 = health.records()["ok.example"]
+        assert rec2["fails"] == 7
+        assert rec2["cooldown_until"] == pytest.approx(t_retry + 2 * COOLDOWN_BASE_SECONDS)
+        assert "ok.example" in health.disabled(now=t_retry + 3600)
+
+        # 恢复命中后清零 fails / zero_streak / cooldown_until
+        health.record("ok.example", 4, now=t_retry + 10000)
+        rec3 = health.records()["ok.example"]
+        assert rec3["fails"] == 0 and rec3["zero_streak"] == 0
+        assert rec3["cooldown_until"] is None
+        assert rec3["last_ok_at"] == pytest.approx(t_retry + 10000)
+
+
+def test_site_health_migrates_legacy_table_and_handles_concurrent_writer(tmp_path):
+    import sqlite3
+    import threading
+    import time
+
+    db = tmp_path / "legacy_health.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE site_health (
+            domain TEXT PRIMARY KEY,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            hits INTEGER NOT NULL DEFAULT 0,
+            ok_runs INTEGER NOT NULL DEFAULT 0,
+            fails INTEGER NOT NULL DEFAULT 0,
+            last_hits INTEGER NOT NULL DEFAULT 0,
+            last_ok_at REAL,
+            last_error TEXT,
+            updated_at REAL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with SiteHealth(db) as h1, SiteHealth(db) as h2:
+        cols = {r[1] for r in h1.conn.execute("PRAGMA table_info(site_health)")}
+        assert {"zero_streak", "cooldown_until"} <= cols
+
+        h1.conn.execute("BEGIN IMMEDIATE")
+        h1.conn.execute(
+            "INSERT OR REPLACE INTO site_health (domain, attempts, hits) VALUES ('lock.example', 1, 1)"
+        )
+        res: dict = {}
+
+        def writer():
+            try:
+                h2.record("other.example", 2)
+                res["ok"] = True
+            except Exception as exc:  # noqa: BLE001
+                res["err"] = exc
+
+        t = threading.Thread(target=writer)
+        t.start()
+        time.sleep(0.2)
+        h1.conn.commit()
+        t.join(timeout=5)
+        assert res.get("ok") is True, res
+
+
+# ---------------------------------------------------------------- patterns / store 校验与命名
+def test_detail_re_and_path_shape_reject_protocol_relative_and_degenerate():
+    html = (
+        '<a href="//cdn.other.com/12345.html">cdn</a>'
+        '<a href="https://699pic.com//99999.html">bad</a>'
+        '<a href="/post/12345.html">good</a>'
+    )
+    assert count_result_links(html) == 1
+    assert derive_result_re(html, "https://699pic.com") == r"https://699pic\.com/[a-z0-9_-]+/\d+\.html"
+    assert _path_shape("//other.com/123.html") is None
+    assert _path_shape("/+/12345") is None
+    assert _path_shape("/12345-+/") is None
+
+
+def test_derive_site_name_and_catalog_validation_and_clean_exports(tmp_path):
+    from pansearch.catalog import derive_site_name, patterns as pat_mod, probe as probe_mod, validate_entry
+
+    assert all(not n.startswith("_") for n in pat_mod.__all__)
+    assert all(not n.startswith("_") for n in probe_mod.__all__)
+
+    assert derive_site_name("www.gutenberg.org") == "gutenberg"
+    assert derive_site_name("www.pdfzj.com") == "pdfzj"
+    assert derive_site_name("www.example.com.cn") == "example"
+    assert derive_site_name("foo.co.uk") == "foo"
+    assert derive_site_name("share.dmhy.org") == "dmhy"
+    assert derive_site_name("https://m.itmop.com/") == "itmop"
+
+    bad_re = SiteEntry(
+        name="bad", domain="bad.example",
+        search="https://bad.example/?s={q}", result_re="https://bad\\.example/[a-z0", verified=True,
+    )
+    assert validate_entry(bad_re)
+    with pytest.raises(ValueError, match="正则"):
+        save_catalog([bad_re], tmp_path / "out.yaml")
+    assert not (tmp_path / "out.yaml").exists()
+
+    bad_tpl = SiteEntry(
+        name="noq", domain="noq.example",
+        search="https://noq.example/?s=fixed", result_re=r"https://noq\.example/\d+\.html", verified=True,
+    )
+    assert validate_entry(bad_tpl)
+    with pytest.raises(ValueError, match=r"\{q\}"):
+        save_catalog([bad_tpl], tmp_path / "out2.yaml")
+
+    bad_shape = SiteEntry(
+        name="slash", domain="slash.example",
+        search="https://slash.example/?s={q}", result_re=r"https://slash\.example/+/\d+", verified=True,
+    )
+    assert validate_entry(bad_shape)
+    with pytest.raises(ValueError):
+        save_catalog([bad_shape], tmp_path / "out3.yaml")
