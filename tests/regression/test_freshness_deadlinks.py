@@ -319,8 +319,10 @@ def test_api_verify_returns_statuses_in_request_order(monkeypatch):
 
 def test_index_html_verifies_revealed_results():
     html = webapp.INDEX_HTML.read_text(encoding="utf-8")
-    assert "fetch('/api/verify'" in html
-    assert "shown += PAGE; renderResults(); verifyShown();" in html
+    js = (webapp.STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "/static/app.js" in html
+    assert "fetch('/api/verify'" in js
+    assert "shown += PAGE; renderResults(); verifyShown();" in js
 
 
 def test_web_search_is_logged_for_sweep(tmp_path, monkeypatch):

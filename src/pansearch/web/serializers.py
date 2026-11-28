@@ -7,12 +7,51 @@ from typing import Optional
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from ..adapters import REGISTRY
 from ..core.models import PanType
 from ..parsing.extract import excerpt
 from ..search.pipeline import SearchOutcome
 
 # 一次按需验活最多多少条：前端每次"显示更多"露出 30 条
 VERIFY_MAX_ITEMS = 60
+
+# 与 CLI / 内联查询操作符保持一致的网盘别名表（小写简体）
+TYPE_ALIASES: dict[str, str] = {
+    "bd": "baidu",
+    "baidupan": "baidu",
+    "百度": "baidu",
+    "百度网盘": "baidu",
+    "度盘": "baidu",
+    "qk": "quark",
+    "夸克": "quark",
+    "夸克网盘": "quark",
+    "ali": "aliyun",
+    "alipan": "aliyun",
+    "阿里": "aliyun",
+    "阿里云": "aliyun",
+    "阿里云盘": "aliyun",
+    "xl": "xunlei",
+    "迅雷": "xunlei",
+    "迅雷云盘": "xunlei",
+    "迅雷网盘": "xunlei",
+    "189": "tianyi",
+    "天翼": "tianyi",
+    "天翼云": "tianyi",
+    "天翼云盘": "tianyi",
+    "uc网盘": "uc",
+    "123pan": "123",
+    "p123": "123",
+    "123网盘": "123",
+    "123云盘": "123",
+    "115pan": "115",
+    "p115": "115",
+    "115网盘": "115",
+    "bt": "magnet",
+    "磁力": "magnet",
+    "磁力链接": "magnet",
+    "直链": "direct",
+    "直链资源": "direct",
+}
 
 
 class VerifyItem(BaseModel):
@@ -22,24 +61,48 @@ class VerifyItem(BaseModel):
 
 class VerifyRequest(BaseModel):
     items: list[VerifyItem] = Field(..., max_length=VERIFY_MAX_ITEMS)
+    no_cache: bool = False
 
 
 def parse_types(types: str | None) -> list[PanType] | None:
-    type_list: list[PanType] | None = None
-    if types:
-        type_list = []
-        for token in types.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            try:
-                type_list.append(PanType(token))
-            except ValueError:
-                # 不能静默跳过：一个都不认识时会退化成 types=None（= 不过滤），
-                # 调用方以为限定了类型，实际拿到全部网盘的结果。
-                raise HTTPException(status_code=422, detail=f"未知网盘类型: {token!r}")
-        type_list = type_list or None
-    return type_list
+    """解析逗号（含中文逗号）分隔的网盘类型，支持大小写与中英文别名；未知值抛 422。"""
+    if not types or not isinstance(types, str):
+        return None
+    type_list: list[PanType] = []
+    for raw in types.replace("，", ",").split(","):
+        token = raw.strip().lower()
+        if not token:
+            continue
+        mapped = TYPE_ALIASES.get(token, token)
+        try:
+            pan = PanType(mapped)
+        except ValueError:
+            # 不能静默跳过：一个都不认识时会退化成 types=None（= 不过滤），
+            # 调用方以为限定了类型，实际拿到全部网盘的结果。
+            raise HTTPException(status_code=422, detail=f"未知网盘类型: {raw.strip()!r}")
+        if pan not in type_list:
+            type_list.append(pan)
+    return type_list or None
+
+
+def parse_sources(sources: str | None) -> list[str] | None:
+    """解析逗号（含中文逗号）分隔的数据源名称并校验是否在 REGISTRY 中；未知值抛 422。"""
+    if not sources or not isinstance(sources, str):
+        return None
+    out: list[str] = []
+    for raw in sources.replace("，", ",").split(","):
+        token = raw.strip().lower()
+        if not token:
+            continue
+        if token not in REGISTRY:
+            valid = ", ".join(sorted(REGISTRY))
+            raise HTTPException(
+                status_code=422,
+                detail=f"未知数据源: {raw.strip()!r}；可选: {valid}",
+            )
+        if token not in out:
+            out.append(token)
+    return out or None
 
 
 def status_fields(res) -> dict:
@@ -53,6 +116,26 @@ def status_fields(res) -> dict:
         "note": res.verify.note if res.verify else None,
         "method": res.verify.method if res.verify else None,
     }
+
+
+def verify_response_item(item: VerifyItem, res) -> dict:
+    """序列化 `/api/verify` 单条响应，回填验活接口发现的 title_hint / size_hint。"""
+    if res is None:
+        return {
+            "url": item.url,
+            "status": "unchecked",
+            "status_label": "未校验",
+            "alive": False,
+        }
+    out = {"url": item.url, **status_fields(res)}
+    title = res.title or (res.verify.title_hint if res.verify else None)
+    size = res.size or (res.verify.size_hint if res.verify else None)
+    if title:
+        out["title"] = title
+        out["display_title"] = excerpt(title, "", 110)
+    if size:
+        out["size"] = size
+    return out
 
 
 def serialize_outcome(outcome: SearchOutcome, limit: int) -> dict:
@@ -71,6 +154,7 @@ def serialize_outcome(outcome: SearchOutcome, limit: int) -> dict:
         "dedup_count": outcome.dedup_count,
         "pruned": outcome.pruned,
         "irrelevant_pruned": outcome.irrelevant_pruned,
+        "excluded_pruned": outcome.excluded_pruned,
         "verify_budget_skipped": outcome.verify_budget_skipped,
         "verify_timeout_skipped": outcome.verify_timeout_skipped,
         "timings": outcome.timings,
@@ -99,11 +183,14 @@ def serialize_outcome(outcome: SearchOutcome, limit: int) -> dict:
                 "pwd": res.pwd,
                 **status_fields(res),
                 "sources": res.sources,
+                "kinds": res.kinds,
                 "origins": res.origins,
                 "hit_count": res.hit_count,
                 "size": res.size,
                 "shared_at": res.shared_at.strftime("%Y-%m-%d") if res.shared_at else None,
                 "score": res.score,
+                "work_group": res.work_group,
+                "group_size": res.group_size,
             }
             for res in results
         ],
@@ -111,10 +198,13 @@ def serialize_outcome(outcome: SearchOutcome, limit: int) -> dict:
 
 
 __all__ = [
+    "TYPE_ALIASES",
     "VERIFY_MAX_ITEMS",
     "VerifyItem",
     "VerifyRequest",
+    "parse_sources",
     "parse_types",
     "serialize_outcome",
     "status_fields",
+    "verify_response_item",
 ]

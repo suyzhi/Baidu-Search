@@ -3,33 +3,40 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
+from .. import __version__
 from ..core.config import verify_ttl_hours
 from ..core.logging import get_logger, setup_logging
 from ..core.models import RawHit
+from ..ops.doctor import collect_status
 from ..parsing.dedupe import build_resources
-from ..search.pipeline import SearchOutcome, search as run_search
+from ..search.pipeline import SearchOutcome, clear_query_cache, search as run_search
 from ..verify.cache import VerifyCache
 from ..verify.pool import VerifierPool
 from .serializers import (
     VERIFY_MAX_ITEMS,
     VerifyItem,
     VerifyRequest,
-    parse_types as _parse_types,
+    parse_sources,
+    parse_types,
     serialize_outcome as _serialize,
-    status_fields as _status_fields,
+    status_fields,
+    verify_response_item,
 )
 
 INDEX_HTML = Path(__file__).parent / "index.html"
+STATIC_DIR = Path(__file__).parent / "static"
 
-logger = get_logger("webapp")
+logger = get_logger(__name__)
 
 # --sfw / adult 过滤的接口说明（CLI 与 Web 的默认值刻意不同，见 README）
 SFW_DESC = "过滤成人来源（javdb / sukebei，见 sources.yaml 的 adult_sources）；Web 端默认开启"
@@ -39,6 +46,7 @@ SFW_DESC = "过滤成人来源（javdb / sukebei，见 sources.yaml 的 adult_so
 # 一次建连接 + schema/migrate 检查，又让并发请求各自持一条连接写同一张表
 # （配合 cache 里的 WAL + busy_timeout 才是真的安全）。这里在应用生命周期内复用一个实例。
 _shared_cache: VerifyCache | None = None
+_html_cache: tuple[int, str] | None = None
 
 
 def shared_cache() -> VerifyCache:
@@ -47,6 +55,33 @@ def shared_cache() -> VerifyCache:
     if _shared_cache is None:
         _shared_cache = VerifyCache(ttl_hours=verify_ttl_hours())
     return _shared_cache
+
+
+def _render_index_html() -> str:
+    """带轻量 mtime 缓存的首页读取，同时替换静态资源版本占位符。"""
+    global _html_cache
+    mtime = INDEX_HTML.stat().st_mtime_ns
+    if _html_cache is None or _html_cache[0] != mtime:
+        raw = INDEX_HTML.read_text(encoding="utf-8")
+        _html_cache = (mtime, raw.replace("__VERSION__", __version__))
+    return _html_cache[1]
+
+
+def _clean_kw(kw: str) -> str:
+    cleaned = kw.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="搜索关键词不能为空")
+    return cleaned
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 @asynccontextmanager
@@ -68,15 +103,72 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
 
 @app.get("/", response_class=HTMLResponse)
 async def index() -> HTMLResponse:
-    return HTMLResponse(INDEX_HTML.read_text(encoding="utf-8"))
+    return HTMLResponse(_render_index_html())
 
 
 @app.get("/api/health")
 async def health() -> dict:
-    return {"ok": True}
+    return {"ok": True, "app": "pansearch", "version": __version__}
+
+
+@app.get("/api/status")
+async def api_status(probe_local: bool = Query(True)) -> dict:
+    """只读采集本地索引、验活缓存与本地服务（PanSou / SearXNG）状态。"""
+    try:
+        return await asyncio.to_thread(collect_status, ttl=30.0, probe_local=probe_local)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取系统状态失败: %s", exc, exc_info=True)
+        return {
+            "status": "warn",
+            "index": {
+                "exists": False,
+                "messages": 0,
+                "with_links": 0,
+                "channels": 0,
+                "paused_valuable": 0,
+                "size_mb": 0.0,
+            },
+            "cache": {"total": 0, "dead": 0, "stale": 0},
+            "services": {"pansou_local": False, "searxng_local": False},
+            "warnings": [f"状态采集失败：{exc}"],
+            "checked_at": "",
+        }
+
+
+@app.get("/api/history")
+async def api_history(limit: int = Query(20, ge=1, le=100)) -> dict:
+    """返回最近搜索与近 30 天常搜关键词。"""
+    cache = shared_cache()
+    if cache is None:
+        return {"recent": [], "popular": []}
+    recent = cache.recent_searches(limit=limit)
+    popular = [
+        {"kw": kw, "count": cnt}
+        for kw, cnt in cache.popular_keywords(days=30, limit=min(limit, 12))
+    ]
+    return {"recent": recent, "popular": popular}
+
+
+@app.delete("/api/history")
+async def api_delete_history(kw: Optional[str] = Query(None)) -> dict:
+    """删除单条关键词历史（传 kw）或清空全部历史（不传 kw）。"""
+    cache = shared_cache()
+    if cache is None:
+        return {"deleted": 0}
+    if kw is not None:
+        target = kw.strip()
+        if not target:
+            raise HTTPException(status_code=422, detail="关键词不能为空")
+        deleted = cache.clear_search_history(target)
+    else:
+        deleted = cache.clear_search_history(None)
+    return {"deleted": deleted}
 
 
 def _log_search(kw: str, outcome: SearchOutcome) -> None:
@@ -84,27 +176,33 @@ def _log_search(kw: str, outcome: SearchOutcome) -> None:
     if outcome.from_cache:
         return
     try:
-        shared_cache().log_search(kw, len(outcome.resources), outcome.alive_count)
+        cache = shared_cache()
+        if cache is not None:
+            cache.log_search(kw, len(outcome.resources), outcome.alive_count)
     except Exception:  # noqa: BLE001  记录失败不影响搜索
         logger.warning("记录搜索历史失败 kw=%r", kw, exc_info=True)
 
 
 @app.get("/api/search")
 async def api_search(
-    kw: str = Query(..., description="搜索关键词"),
+    kw: str = Query(..., min_length=1, max_length=500, description="搜索关键词"),
     types: Optional[str] = Query(None, description="网盘类型，逗号分隔"),
     limit: int = Query(50, ge=1, le=500),
     alive_only: bool = Query(True),
     strict: bool = Query(False, description="严格模式：连无法验活的网盘一并剔除"),
     verify: bool = Query(True),
     sfw: bool = Query(True, description=SFW_DESC),
+    sources: Optional[str] = Query(None, description="限定数据源，逗号分隔"),
 ) -> JSONResponse:
-    type_list = _parse_types(types)
+    kw = _clean_kw(kw)
+    type_list = parse_types(types)
+    source_list = parse_sources(sources)
 
     try:
         outcome = await run_search(
             kw,
             types=type_list,
+            source_names=source_list,
             do_verify=verify,
             alive_only=alive_only,
             strict=strict,
@@ -115,7 +213,7 @@ async def api_search(
     except Exception:
         # 能走到这里的通常是真正的程序 bug（数据源故障已经在 pipeline 内部被隔离成
         # errors/degraded），必须服务端留痕，而不是只让客户端看到一个 500。
-        logger.exception("搜索失败（非流式）kw=%r types=%s sfw=%s", kw, types, sfw)
+        logger.exception("搜索失败（非流式）kw=%r types=%s sources=%s sfw=%s", kw, types, sources, sfw)
         raise
     _log_search(kw, outcome)
     return JSONResponse(_serialize(outcome, limit))
@@ -123,11 +221,10 @@ async def api_search(
 
 @app.post("/api/verify")
 async def api_verify(req: VerifyRequest) -> dict:
-    """按需验活：用户翻到哪里验到哪里。
+    """按需验活：用户翻到哪里验到哪里，亦支持单卡强制重验（no_cache=True）。
 
     搜索时的验活预算只覆盖最相关的一批；「显示更多」露出的未校验结果由前端送到这里，
-    结果写进同一个验活缓存（死链同样进永久死链表），下次搜索直接复用。
-    返回与请求一一对应的状态字段；识别不了的链接原样返回 unchecked。
+    结果写进同一个验活缓存（死链同样进永久死链表），并失效查询缓存以免后续搜索返回旧状态。
     """
     resources = []
     for item in req.items:
@@ -136,18 +233,14 @@ async def api_verify(req: VerifyRequest) -> dict:
     targets = [r for r in resources if r is not None]
     if targets:
         async with VerifierPool(cache=shared_cache()) as pool:
-            await pool.verify_all(targets, budget=len(targets))
+            if req.no_cache or _supports_kwarg(pool.verify_all, "no_cache"):
+                await pool.verify_all(targets, budget=len(targets), no_cache=req.no_cache)
+            else:
+                await pool.verify_all(targets, budget=len(targets))
+        clear_query_cache()
     return {
         "results": [
-            {
-                "url": item.url,
-                **(
-                    _status_fields(res)
-                    if res is not None
-                    else {"status": "unchecked", "status_label": "未校验", "alive": False}
-                ),
-            }
-            for item, res in zip(req.items, resources)
+            verify_response_item(item, res) for item, res in zip(req.items, resources)
         ]
     }
 
@@ -161,8 +254,11 @@ async def api_search_stream(
     strict: bool = Query(False),
     verify: bool = Query(True),
     sfw: bool = Query(True, description=SFW_DESC),
+    sources: Optional[str] = Query(None, description="限定数据源，逗号分隔"),
 ) -> StreamingResponse:
-    type_list = _parse_types(types)
+    kw = _clean_kw(kw)
+    type_list = parse_types(types)
+    source_list = parse_sources(sources)
 
     async def events():
         # 最多缓存最新一帧；客户端慢也不会积累大量完整结果快照。
@@ -181,6 +277,7 @@ async def api_search_stream(
                 outcome = await run_search(
                     kw,
                     types=type_list,
+                    source_names=source_list,
                     do_verify=verify,
                     alive_only=alive_only,
                     strict=strict,
@@ -191,7 +288,7 @@ async def api_search_stream(
                 _log_search(kw, outcome)
                 await emit("complete", _serialize(outcome, limit))
             except Exception as exc:
-                logger.exception("流式搜索失败 kw=%r types=%s sfw=%s", kw, types, sfw)
+                logger.exception("流式搜索失败 kw=%r types=%s sources=%s sfw=%s", kw, types, sources, sfw)
                 await emit("error", {"message": str(exc)})
 
         task = asyncio.create_task(run())
@@ -223,19 +320,21 @@ def serve(host: str = "127.0.0.1", port: int = 8765, reload: bool = False) -> No
 
     # 先装好项目日志，再起服务：Web 层的异常才有地方落。
     setup_logging()
-    logger.info("pansearch Web UI: http://%s:%s", host, port)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    logger.info("pansearch Web UI: http://%s:%s (reload=%s)", host, port, reload)
+    target = "pansearch.web.server:app" if reload else app
+    uvicorn.run(target, host=host, port=port, reload=reload, log_level="info")
 
 
 __all__ = [
     "INDEX_HTML",
     "SFW_DESC",
+    "STATIC_DIR",
     "VERIFY_MAX_ITEMS",
     "VerifyItem",
     "VerifyRequest",
-    "_serialize",
     "app",
     "lifespan",
     "serve",
     "shared_cache",
+    "status_fields",
 ]

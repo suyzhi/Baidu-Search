@@ -139,7 +139,10 @@ def test_web_lifespan_owns_one_shared_verify_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "_shared_cache", None)
 
     with TestClient(webapp.app) as client:
-        assert client.get("/api/health").json() == {"ok": True}
+        health = client.get("/api/health").json()
+        assert health["ok"] is True
+        assert health["app"] == "pansearch"
+        assert health["version"]
         cache = webapp._shared_cache
         assert cache is not None
         assert webapp.shared_cache() is cache, "同一进程内必须复用同一条缓存连接"
@@ -152,8 +155,10 @@ def test_web_lifespan_owns_one_shared_verify_cache(tmp_path, monkeypatch):
 def test_index_html_exposes_sfw_toggle():
     """前端也要真的把这个开关接上，否则参数加了也没人口。"""
     html = webapp.INDEX_HTML.read_text(encoding="utf-8")
+    js = (webapp.STATIC_DIR / "app.js").read_text(encoding="utf-8")
     assert 'id="sfw"' in html
-    assert "sfw: $('#sfw').checked" in html, "搜索请求里必须带上 sfw 参数"
+    assert "/static/app.js" in html
+    assert "sfw: $('#sfw').checked" in js, "搜索请求里必须带上 sfw 参数"
 
 
 def test_verifier_pool_reuses_external_cache(tmp_path):
