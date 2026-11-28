@@ -440,20 +440,23 @@ class VerifierPool:
         resources: list[Resource],
         *,
         budget: int = 0,
+        use_cache: bool = True,
         no_cache: bool = False,
     ) -> None:
         """预算只计未缓存的联网校验；先恢复全部缓存，再处理按相关性排好的候选。
 
         prefetch 已发起的验活计入预算；还没完成的和新发起的共用同一个 deadline。
-        no_cache=True 时跳过缓存与 early 复用，强制发起实时校验（供手动单卡复验）。
+        no_cache=True 或 use_cache=False 时跳过缓存与 early 复用，强制发起实时校验
+        （新结论照常写回缓存，供 verify --no-cache 与手动单卡复验使用）。
         """
+        bypass_cache = no_cache or (not use_cache)
         pending: list[Resource] = []
         awaiting: list[tuple[Resource, asyncio.Task]] = []
         for res in resources:
             if not self.supports(res.pan_type):
-                await self.verify(res, use_cache=not no_cache)  # API 直链与不支持验活的类型无需网络。
+                await self.verify(res, use_cache=not bypass_cache)  # API 直链与不支持验活的类型无需网络。
                 continue
-            if not no_cache:
+            if not bypass_cache:
                 early = self._lookup_early(res)
                 if early is not None:
                     awaiting.append((res, early))
@@ -472,7 +475,7 @@ class VerifierPool:
         self.stats["timeout_skipped"] = 0
         self.stats["early"] = self._early_used
         if budget > 0:
-            room = max(0, budget - (0 if no_cache else self._early_used))
+            room = max(0, budget - (0 if bypass_cache else self._early_used))
             skipped, pending = pending[room:], pending[:room]
             self.stats["budget_skipped"] = len(skipped)
             for res in skipped:

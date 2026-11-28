@@ -257,22 +257,26 @@ def extract_from_text(
         if not lk["pwd"] and lk["pan_type"] not in _NO_PWD_TYPES:
             lk["pwd"] = pwd_hint or None
 
-    seen: set[str] = set()
+    seen: dict[str, RawHit] = {}
     hits: list[RawHit] = []
     for lk in links:
-        if lk["url"] in seen:
+        first = seen.get(lk["url"])
+        if first is not None:
+            # 同一链接出现多次只留第一次；但第一次没带码、后面那次带了（先贴裸链接、
+            # 后面再补 ?pwd=xxxx）时，码不能跟着重复项一起丢 —— 与 build_resources 合并口径一致
+            if lk["pwd"] and not first.pwd:
+                first.pwd = lk["pwd"]
             continue
-        seen.add(lk["url"])
-        hits.append(
-            RawHit(
-                source=source,
-                kind=kind,
-                url=lk["url"],
-                pwd=lk["pwd"],
-                title=title,
-                size=size,
-                shared_at=when,
-                origin=origin or lk["url"],
-            )
+        hit = RawHit(
+            source=source,
+            kind=kind,
+            url=lk["url"],
+            pwd=lk["pwd"],
+            title=title,
+            size=size,
+            shared_at=when,
+            origin=origin or lk["url"],
         )
+        hits.append(hit)
+        seen[lk["url"]] = hit
     return hits

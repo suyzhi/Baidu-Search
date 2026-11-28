@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import sys
 import threading
@@ -14,23 +15,39 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+import click
 import typer
 from rich import box
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
-from ..core.models import RawHit, Resource, Status
-from ..parsing.dedupe import build_resources
+from ..core.models import PanType, Resource, Status
+from ..parsing.normalize import detect_pan_type, looks_like_share
 from ..search.pipeline import build_adapters, search as run_search
+from ..verify import pool as verify_pool
+from ..verify.batch import (
+    BatchReport,
+    Collected,
+    build_batch,
+    collect_hits,
+    remark,
+    summarize,
+    to_export_item,
+    to_export_row,
+    verify_batch,
+    was_cached,
+)
 from ..verify.cache import VerifyCache
-from ..verify.pool import VerifierPool
 from .render import (
     STATUS_STYLE,
     build_json_payload,
     build_summary,
     console,
     copy_to_clipboard,
+    csv_safe,
+    err_console,
     export_csv,
     export_json,
     export_markdown,
@@ -77,76 +94,323 @@ def _wait_and_open_browser(
         stop_event.wait(interval)
 
 
-def _parse_verify_line(line: str) -> tuple[str, str | None] | None:
-    """解析批量校验文件的单行：`URL` 或 `URL [提取码]`，忽略空行与注释。"""
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        return None
-    parts = stripped.split()
-    if len(parts) >= 2 and len(parts[1]) == 4 and parts[1].isalnum():
-        return parts[0], parts[1]
-    return stripped, None
+def _looks_like_url_arg(token: str) -> bool:
+    """判断命令行参数是不是 URL（用于区分 `--json <文件路径>` 与 `--json <网盘链接>`）。"""
+    low = token.lower()
+    if low.startswith(("http://", "https://", "magnet:")):
+        return True
+    if "/" not in token:
+        return False
+    probe = f"https://{token}"
+    pan_type = detect_pan_type(probe)
+    return pan_type is not PanType.OTHER and looks_like_share(pan_type, probe)
 
 
-def _compute_verify_exit_code(entries: list[tuple[str, str | None, Resource | None]]) -> int:
+class _VerifyCommand(typer.core.TyperCommand):
+    """允许 `verify --json` 既可作无值开关（输出纯净 JSON 到 stdout），也可接路径 `--json out.json`。"""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        rewritten: list[str] = []
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                rewritten.extend(args[i:])
+                break
+            if tok == "--json":
+                nxt = args[i + 1] if i + 1 < len(args) else None
+                if nxt is None or nxt == "--":
+                    rewritten.append("--json=-")
+                    i += 1
+                    continue
+                if nxt == "-":
+                    rewritten.append("--json=-")
+                    i += 2
+                    continue
+                if nxt.startswith("-") or _looks_like_url_arg(nxt):
+                    rewritten.append("--json=-")
+                    i += 1
+                    continue
+            rewritten.append(tok)
+            i += 1
+        return super().parse_args(ctx, rewritten)
+
+
+def _decode_input(data: bytes) -> str:
+    """先按 UTF-8（含 BOM）解码，失败再按 GB18030（Windows 记事本 / cmd 管道的 GBK 文本）。"""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("gb18030", errors="replace")
+
+
+def _read_verify_input(spec: str, *, json_stdout: bool = False) -> tuple[str, str]:
+    """读 -f 指定的输入，返回 (文本, 来源名)；- 为标准输入，与文件按同一套规则解码。"""
+    if spec == "-":
+        stream = getattr(sys.stdin, "buffer", None)
+        return (_decode_input(stream.read()) if stream is not None else sys.stdin.read()), "stdin"
+    path = Path(spec)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        msg = f"无法读取 {path}：{exc.strerror or exc}"
+        if json_stdout:
+            typer.echo(
+                json.dumps(
+                    {"exit_code": 1, "error": msg, "results": []},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            err_console.print(f"[red]{escape(msg)}[/red]")
+        raise typer.Exit(1)
+    return _decode_input(data), path.name
+
+
+def _compute_batch_exit_code(resources: list[Resource], unrecognised: list[str]) -> int:
     """脚本友好退出码：0=全活，3=任一失效/不存在，1=无法识别/空输入，2=不支持/未知。"""
-    if not entries:
+    if not resources:
         return 1
     has_dead = False
-    has_unrecognized = False
     has_unknown = False
-    for _, _, res in entries:
-        if res is None:
-            has_unrecognized = True
-            continue
+    for res in resources:
         if res.status in _DEAD_STATUSES:
             has_dead = True
         elif res.status in _UNKNOWN_STATUSES:
             has_unknown = True
     if has_dead:
         return 3
-    if has_unrecognized:
+    if unrecognised:
         return 1
     if has_unknown:
         return 2
     return 0
 
 
-def _verify_record(raw_url: str, item_pwd: str | None, res: Resource | None) -> dict:
-    if res is None:
-        return {
-            "input_url": raw_url,
-            "url": raw_url,
-            "pan_type": None,
-            "pan_label": None,
-            "pwd": item_pwd,
-            "status": "unrecognized",
-            "status_label": "无法识别",
-            "alive": False,
-            "pwd_verified": False,
-            "method": None,
-            "errno": None,
-            "note": None,
-            "title_hint": None,
-            "size_hint": None,
-        }
-    vr = res.verify
-    return {
-        "input_url": raw_url,
-        "url": res.open_url(),
-        "pan_type": res.pan_type.value,
-        "pan_label": res.pan_type.label,
-        "pwd": res.pwd,
-        "status": res.status.value,
-        "status_label": res.status_label,
-        "alive": res.status.alive,
-        "pwd_verified": res.pwd_verified,
-        "method": vr.method if vr else None,
-        "errno": vr.errno if vr else None,
-        "note": vr.note if vr else None,
-        "title_hint": vr.title_hint if vr else None,
-        "size_hint": vr.size_hint if vr else None,
+def _write_verify_csv(path: Path, resources: list[Resource]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{k: csv_safe(v) for k, v in to_export_row(res).items()} for res in resources]
+    fieldnames = (
+        list(rows[0].keys())
+        if rows
+        else ["状态", "网盘", "链接", "提取码", "标题", "备注"]
+    )
+    with path.open("w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _verify_single(url: str, pwd: Optional[str], no_cache: bool) -> None:
+    """单条校验：保持输出格式、title_hint/size_hint 提示与退出码（0/1/2/3）。"""
+    got = collect_hits(url, source_name="cli")
+    if pwd:
+        for hit in got.hits:
+            hit.pwd = pwd
+    built = build_batch(got)
+    if not built:
+        console.print(
+            "[red]无法识别的链接（支持百度网盘 / 夸克 / 阿里云盘 / 115 / 天翼189）[/red]"
+        )
+        raise typer.Exit(1)
+
+    target = built[0]
+
+    async def _run() -> BatchReport:
+        async with verify_pool.VerifierPool() as pool:
+            return await verify_batch([target], pool, use_cache=not no_cache)
+
+    asyncio.run(_run())
+    result = target.verify
+    if result is None or result.status is Status.UNSUPPORTED:
+        console.print(
+            f"[yellow]{escape(target.pan_type.label)} 暂不支持验活（接口需要验证码或已变更）[/yellow]"
+        )
+        raise typer.Exit(2)
+
+    style = STATUS_STYLE.get(result.status, "")
+    detail = f"method={result.method or '-'}"
+    if result.errno is not None:
+        detail += f"  errno={result.errno}"
+    label = target.status_label
+    head = f"[{style}]{escape(label)}[/{style}]" if style else escape(label)
+    note_seg = f"  [dim]{escape(result.note)}[/dim]" if result.note else ""
+    console.print(f"{head}  {escape(target.pan_type.label)}  {escape(detail)}{note_seg}")
+    hints = []
+    if result.title_hint:
+        hints.append(f"标题: {escape(result.title_hint)}")
+    if result.size_hint:
+        hints.append(f"大小: {escape(result.size_hint)}")
+    if hints:
+        console.print(f"  [cyan]{'  ｜  '.join(hints)}[/cyan]")
+
+    exit_code = _compute_batch_exit_code([target], [])
+    if exit_code != 0:
+        raise typer.Exit(exit_code)
+
+
+def _verify_batch_cli(
+    urls: list[str],
+    *,
+    pwd: Optional[str],
+    file: Optional[str],
+    no_cache: bool,
+    alive_only: bool,
+    json_stdout: bool,
+    json_path: Optional[Path],
+    csv_out: Optional[Path],
+) -> None:
+    """批量校验：表格 + 汇总；--alive-only 时 stdout 只留存活链接，--json(无路径/-) 时输出纯净 JSON。"""
+    out = err_console if (alive_only or json_stdout) else console
+    collected = Collected()
+    for raw in urls:
+        got = collect_hits(raw, source_name="cli")
+        if pwd:  # 只可能是"单条链接 + 导出/管道参数"
+            for hit in got.hits:
+                hit.pwd = pwd
+        if not got.hits and not got.unrecognised:
+            got.unrecognised.append(raw)
+        collected.extend(got)
+    if file is not None:
+        text, name = _read_verify_input(file, json_stdout=json_stdout)
+        collected.extend(collect_hits(text, source_name=name))
+
+    resources = build_batch(collected)
+    unrecognised = collected.unrecognised
+    if not resources:
+        if json_stdout:
+            typer.echo(
+                json.dumps(
+                    {
+                        "exit_code": 1,
+                        "error": "没有识别到可校验的网盘链接",
+                        "summary": {
+                            **summarize([]),
+                            "inputs": 0,
+                            "duplicates": 0,
+                            "unrecognised": len(unrecognised),
+                        },
+                        "unrecognised": unrecognised,
+                        "results": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            out.print(
+                "[red]没有识别到可校验的网盘链接[/red]"
+                "（支持百度网盘 / 夸克 / 阿里云盘 / 115 / 天翼189；其余网盘会标为不支持）"
+            )
+            if unrecognised:
+                out.print(
+                    f"[dim]无法识别 {len(unrecognised)} 条："
+                    f"{escape(truncate('、'.join(unrecognised[:5]), 120))}[/dim]"
+                )
+        raise typer.Exit(1)
+
+    async def _run(on_progress=None) -> BatchReport:
+        async with verify_pool.VerifierPool() as pool:
+            return await verify_batch(
+                resources,
+                pool,
+                use_cache=not no_cache,
+                on_progress=on_progress,
+            )
+
+    if json_stdout:
+        report = asyncio.run(_run())
+    else:
+        with out.status(f"[cyan]正在校验 {len(resources)} 条链接…[/cyan]") as spinner:
+            def progress(done: int, total: int) -> None:
+                spinner.update(f"[cyan]正在校验链接 {done}/{total}…[/cyan]")
+
+            report = asyncio.run(_run(on_progress=progress))
+
+    counts = report.counts
+    duplicates = len(collected.hits) - len(resources)
+    exit_code = _compute_batch_exit_code(resources, unrecognised)
+
+    payload = {
+        "exit_code": exit_code,
+        "summary": {
+            **counts,
+            "inputs": len(collected.hits),
+            "duplicates": duplicates,
+            "unrecognised": len(unrecognised),
+        },
+        "unrecognised": unrecognised,
+        "results": [to_export_item(res) for res in resources],
     }
+
+    if json_stdout:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        if csv_out is not None:
+            _write_verify_csv(csv_out, resources)
+        if exit_code != 0:
+            raise typer.Exit(exit_code)
+        return
+
+    if alive_only:
+        for res in report.alive:
+            typer.echo(res.copy_text())
+    else:
+        table = Table(box=box.SIMPLE, header_style="bold cyan")
+        table.add_column("#", justify="right", no_wrap=True)
+        table.add_column("状态", no_wrap=True)
+        table.add_column("网盘", no_wrap=True)
+        table.add_column("链接", overflow="fold")
+        table.add_column("提取码", no_wrap=True)
+        # 备注限宽：终端不够宽时 Rich 先压最宽的可折行列，不限的话被折断的是链接
+        table.add_column("备注", overflow="fold", max_width=32)
+        for i, res in enumerate(resources, 1):
+            note = Text(truncate(remark(res), 60))
+            if was_cached(res):
+                note.append(" (缓存)" if note.plain else "(缓存)", style="dim")
+            table.add_row(
+                str(i),
+                Text(res.status_label, style=STATUS_STYLE.get(res.status, "")),
+                res.pan_type.label,
+                Text(res.open_url()),
+                Text(res.pwd or ""),
+                note,
+            )
+        console.print(table)
+
+    out.print(
+        f"共 [bold]{counts['total']}[/bold] 条"
+        + (f"（去重合并 {duplicates} 条）" if duplicates else "")
+        + f" ｜ 存活 [green]{counts['alive']}[/green]"
+        f" ｜ 码不对 [yellow]{counts['wrong_pwd']}[/yellow]"
+        f" ｜ 失效 [red]{counts['dead']}[/red]"
+        f" ｜ 不支持 {counts['unsupported']} ｜ 未知 {counts['unknown']}"
+        f" ｜ 缓存命中 {counts['cache_hit']}"
+        + (f" ｜ [yellow]无法识别 {len(unrecognised)}[/yellow]" if unrecognised else "")
+    )
+    if counts["unsupported"]:
+        out.print(
+            f"[dim]不支持验活的 {counts['unsupported']} 条（迅雷/UC/123/PikPak/磁力等）"
+            f"未经验证，不代表有效[/dim]"
+        )
+    if unrecognised:
+        out.print(
+            f"[dim]无法识别：{escape(truncate('、'.join(unrecognised[:5]), 120))}"
+            + (f" 等 {len(unrecognised)} 条" if len(unrecognised) > 5 else "")
+            + "[/dim]"
+        )
+
+    if json_path is not None:
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        out.print(f"[green]已导出 JSON → {escape(str(json_path))}[/green]")
+
+    if csv_out is not None:
+        _write_verify_csv(csv_out, resources)
+        out.print(f"[green]已导出 CSV → {escape(str(csv_out))}[/green]")
+
+    if exit_code != 0:
+        raise typer.Exit(exit_code)
 
 
 def _db_size_mb(path_str: str) -> float | None:
@@ -282,50 +546,51 @@ def register(app: typer.Typer) -> None:
                         f"{escape(text)}"
                     )
 
-    @app.command()
+    @app.command(cls=_VerifyCommand)
     def verify(
-        urls: Optional[list[str]] = typer.Argument(None, help="网盘分享链接（支持传入多条批量校验）"),
-        pwd: Optional[str] = typer.Option(None, "--pwd", "-p", help="提取码"),
+        urls: Optional[list[str]] = typer.Argument(
+            None,
+            help="网盘分享链接，可给多个（只给一条且不带 -f/导出参数 时即单条校验）",
+            show_default=False,
+        ),
+        pwd: Optional[str] = typer.Option(None, "--pwd", "-p", help="提取码（仅限单条链接）"),
         file: Optional[str] = typer.Option(
             None,
             "--file",
             "-f",
-            help="从文件逐行读取链接（传 - 从 stdin 读取）",
+            help="批量：从文件读取（- 表示标准输入）；任意文本，或 search/verify 导出的 CSV / JSON",
         ),
         no_cache: bool = typer.Option(False, "--no-cache", help="忽略缓存重新校验"),
-        json_out: bool = typer.Option(False, "--json", help="以 JSON 格式输出校验结果"),
+        alive_only: bool = typer.Option(
+            False,
+            "--alive-only",
+            help="批量：stdout 只输出存活链接（一行一条，便于管道），汇总走 stderr；导出文件仍含全部结果",
+        ),
+        json_out: Optional[str] = typer.Option(
+            None,
+            "--json",
+            help="导出为 JSON（不传路径或传 - 输出纯净 JSON 到 stdout，传文件路径则写入文件）",
+        ),
+        csv_out: Optional[Path] = typer.Option(None, "--csv", help="批量结果导出为 CSV"),
     ) -> None:
-        """校验单条或批量网盘链接是否有效（支持百度/夸克/阿里/115/天翼）。"""
-        raw_inputs: list[tuple[str, str | None]] = []
-        for raw in urls or []:
-            raw_inputs.append((raw, pwd))
+        """校验单条或批量网盘链接是否有效（支持百度/夸克/阿里/115/天翼）。
 
-        if file is not None:
-            if file == "-":
-                raw_text = sys.stdin.read()
-            else:
-                fpath = Path(file)
-                if not fpath.exists():
-                    if json_out:
-                        typer.echo(
-                            json.dumps(
-                                {"exit_code": 1, "error": f"文件不存在：{fpath}", "results": []},
-                                ensure_ascii=False,
-                                indent=2,
-                            )
-                        )
-                    else:
-                        console.print(f"[red]文件不存在：{escape(str(fpath))}[/red]")
-                    raise typer.Exit(1)
-                raw_text = fpath.read_text(encoding="utf-8", errors="replace")
-            for line in raw_text.splitlines():
-                parsed = _parse_verify_line(line)
-                if parsed is not None:
-                    u, line_pwd = parsed
-                    raw_inputs.append((u, line_pwd or pwd))
+        只给一条链接、且不带 -f / --alive-only / --json / --csv 时为单条校验；
+        其余情况按批量处理：按分享指纹去重、表格 + 汇总，迅雷/UC/123/PikPak/磁力/直链标"不支持"且不算存活。
+        退出码：0=全活 / 3=含失效 / 1=无法识别或空输入 / 2=不支持或未知或非法参数。
+        """
+        url_list = list(urls or [])
+        json_stdout = json_out == "-"
+        json_path = Path(json_out) if (json_out is not None and not json_stdout) else None
 
-        if not raw_inputs:
-            if json_out:
+        if pwd is not None and (len(url_list) != 1 or file is not None):
+            raise typer.BadParameter(
+                "只能配合单条链接使用；批量时请把提取码写进链接（?pwd=xxxx）或输入文本里",
+                param_hint="'--pwd' / '-p'",
+            )
+
+        if not url_list and file is None:
+            if json_stdout:
                 typer.echo(
                     json.dumps(
                         {"exit_code": 1, "error": "未提供待校验链接", "results": []},
@@ -334,141 +599,31 @@ def register(app: typer.Typer) -> None:
                     )
                 )
             else:
-                console.print("[red]请提供至少一条网盘分享链接，或使用 --file <路径|->[/red]")
+                err_console.print(
+                    "[red]请给出至少一条网盘分享链接，或使用 -f/--file <路径|->（- 表示标准输入）[/red]"
+                )
             raise typer.Exit(1)
 
-        entries: list[tuple[str, str | None, Resource | None]] = []
-        for raw_url, item_pwd in raw_inputs:
-            if not raw_url.strip():
-                entries.append((raw_url, item_pwd, None))
-                continue
-            built = build_resources(
-                [RawHit(source="cli", kind="manual", url=raw_url, pwd=item_pwd)]
-            )
-            entries.append((raw_url, item_pwd, built[0] if built else None))
-
-        targets = [res for _, _, res in entries if res is not None]
-
-        async def _run() -> None:
-            if not targets:
-                return
-            async with VerifierPool() as pool:
-                await pool.verify_all(targets, budget=0, no_cache=no_cache)
-
-        asyncio.run(_run())
-
-        exit_code = _compute_verify_exit_code(entries)
-        records = [_verify_record(u, p, r) for u, p, r in entries]
-
-        if json_out:
-            summary = {
-                "total": len(records),
-                "alive": sum(1 for r in records if r["alive"]),
-                "dead": sum(1 for r in records if r["status"] in ("dead", "not_found")),
-                "unsupported": sum(1 for r in records if r["status"] == "unsupported"),
-                "unknown": sum(1 for r in records if r["status"] in ("unknown", "unchecked")),
-                "unrecognized": sum(1 for r in records if r["status"] == "unrecognized"),
-            }
-            typer.echo(
-                json.dumps(
-                    {"exit_code": exit_code, "summary": summary, "results": records},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            if exit_code != 0:
-                raise typer.Exit(exit_code)
+        if (
+            len(url_list) == 1
+            and file is None
+            and not alive_only
+            and json_out is None
+            and csv_out is None
+        ):
+            _verify_single(url_list[0], pwd, no_cache)
             return
 
-        if len(entries) == 1:
-            raw_url, _, target = entries[0]
-            if target is None:
-                console.print(
-                    "[red]无法识别的链接（支持百度网盘 / 夸克 / 阿里云盘 / 115 / 天翼189）[/red]"
-                )
-                raise typer.Exit(1)
-            result = target.verify
-            if result is None or result.status is Status.UNSUPPORTED:
-                console.print(
-                    f"[yellow]{escape(target.pan_type.label)} 暂不支持验活（接口需要验证码或已变更）[/yellow]"
-                )
-                raise typer.Exit(2)
-
-            style = STATUS_STYLE.get(result.status, "")
-            detail = f"method={result.method or '-'}"
-            if result.errno is not None:
-                detail += f"  errno={result.errno}"
-            label = target.status_label
-            head = f"[{style}]{escape(label)}[/{style}]" if style else escape(label)
-            note_seg = f"  [dim]{escape(result.note)}[/dim]" if result.note else ""
-            console.print(f"{head}  {escape(target.pan_type.label)}  {escape(detail)}{note_seg}")
-            hints = []
-            if result.title_hint:
-                hints.append(f"标题: {escape(result.title_hint)}")
-            if result.size_hint:
-                hints.append(f"大小: {escape(result.size_hint)}")
-            if hints:
-                console.print(f"  [cyan]{'  ｜  '.join(hints)}[/cyan]")
-        else:
-            table = Table(box=box.SIMPLE, header_style="bold cyan")
-            table.add_column("#", justify="right")
-            table.add_column("状态")
-            table.add_column("网盘")
-            table.add_column("链接")
-            table.add_column("标题 / 大小")
-            table.add_column("详情")
-            for idx, (raw_url, _, res) in enumerate(entries, 1):
-                if res is None:
-                    table.add_row(
-                        str(idx),
-                        "[red]无法识别[/red]",
-                        "-",
-                        escape(truncate(raw_url, 56)),
-                        "-",
-                        "-",
-                    )
-                    continue
-                style = STATUS_STYLE.get(res.status, "")
-                status_text = escape(res.status_label)
-                badge = f"[{style}]{status_text}[/{style}]" if style else status_text
-                vr = res.verify
-                hint_parts = []
-                if vr and vr.title_hint:
-                    hint_parts.append(truncate(vr.title_hint, 40))
-                if vr and vr.size_hint:
-                    hint_parts.append(vr.size_hint)
-                detail_parts = []
-                if vr and vr.method:
-                    detail_parts.append(vr.method)
-                if vr and vr.errno is not None:
-                    detail_parts.append(f"errno={vr.errno}")
-                if vr and vr.note:
-                    detail_parts.append(truncate(vr.note, 40))
-                table.add_row(
-                    str(idx),
-                    badge,
-                    escape(res.pan_type.label),
-                    escape(truncate(res.open_url(), 56)),
-                    escape(" · ".join(hint_parts)) if hint_parts else "-",
-                    escape(" ".join(detail_parts)) if detail_parts else "-",
-                )
-            console.print(table)
-            n_alive = sum(1 for r in records if r["alive"])
-            n_dead = sum(1 for r in records if r["status"] in ("dead", "not_found"))
-            n_other = sum(
-                1 for r in records if r["status"] in ("unsupported", "unknown", "unchecked")
-            )
-            n_bad = sum(1 for r in records if r["status"] == "unrecognized")
-            console.print(
-                f"共 [bold]{len(records)}[/bold] 条："
-                f"存活 [green]{n_alive}[/green] ｜ "
-                f"失效 [red]{n_dead}[/red] ｜ "
-                f"不支持/未知 [yellow]{n_other}[/yellow]"
-                + (f" ｜ 无法识别 [red]{n_bad}[/red]" if n_bad else "")
-            )
-
-        if exit_code != 0:
-            raise typer.Exit(exit_code)
+        _verify_batch_cli(
+            url_list,
+            pwd=pwd,
+            file=file,
+            no_cache=no_cache,
+            alive_only=alive_only,
+            json_stdout=json_stdout,
+            json_path=json_path,
+            csv_out=csv_out,
+        )
 
     @app.command()
     def stats() -> None:

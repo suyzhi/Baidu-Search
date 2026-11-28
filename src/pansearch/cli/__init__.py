@@ -37,7 +37,7 @@ def _root(
             Panel(
                 "[bold]pansearch[/bold] —— 全网网盘资源搜索器\n\n"
                 "  pansearch search \"关键词\"      命令行搜索（默认只显示存活链接，支持 -排除/pan:/fmt:/after:）\n"
-                "  pansearch verify <链接...>     校验单条或批量链接（支持 --file / --json）\n"
+                "  pansearch verify <链接...>     校验单条或批量链接（支持 -f 文件/stdin、--alive-only、--json、--csv）\n"
                 "  pansearch web                  启动本地网页版搜索器\n"
                 "  pansearch doctor               只读诊断数据库、配置、定时任务与资产健康\n"
                 "  pansearch stats                本地缓存与历史搜索统计\n"

@@ -2,6 +2,21 @@
 
 from .baidu import BaiduVerifier, verify_all
 from .base import HttpSignal, ServiceCircuit, ServiceVerifier, format_size_bytes, path_id
+from .batch import (
+    SUMMARY_KEYS,
+    BatchReport,
+    Collected,
+    bucket,
+    build_batch,
+    collect_hits,
+    remark,
+    summarize,
+    to_export_item,
+    to_export_row,
+    uncsv,
+    verify_batch,
+    was_cached,
+)
 from .cache import CACHE_VERSION, VerifyCache, dead_key, dead_subset
 from .pool import VerifierPool, prune
 from .services import (
@@ -15,8 +30,11 @@ from .services import (
 __all__ = [
     "CACHE_VERSION",
     "SERVICE_VERIFIERS",
+    "SUMMARY_KEYS",
     "AliyunVerifier",
     "BaiduVerifier",
+    "BatchReport",
+    "Collected",
     "HttpSignal",
     "Pan115Verifier",
     "QuarkVerifier",
@@ -25,10 +43,20 @@ __all__ = [
     "TianyiVerifier",
     "VerifierPool",
     "VerifyCache",
+    "bucket",
+    "build_batch",
+    "collect_hits",
     "dead_key",
     "dead_subset",
     "format_size_bytes",
     "path_id",
     "prune",
+    "remark",
+    "summarize",
+    "to_export_item",
+    "to_export_row",
+    "uncsv",
     "verify_all",
+    "verify_batch",
+    "was_cached",
 ]

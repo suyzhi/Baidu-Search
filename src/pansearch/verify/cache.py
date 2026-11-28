@@ -314,25 +314,36 @@ class VerifyCache:
         """
         ref_now = time.time() if now is None else float(now)
         cutoff = ref_now - older_than_hours * 3600
+        prefix = f"v{CACHE_VERSION}|"
         if dead_retry_days is not None:
             dead_cutoff = min(cutoff, ref_now - dead_retry_days * 86400)
             rows = self.conn.execute(
                 "SELECT surl, status, checked_at FROM verify_cache"
                 " WHERE checked_at <= ?"
+                "   AND substr(surl, 1, ?) = ?"
                 "   AND (status NOT IN (?, ?) OR checked_at <= ?)"
                 " ORDER BY checked_at ASC LIMIT ?",
-                (cutoff, _DEAD_STATUSES[0], _DEAD_STATUSES[1], dead_cutoff, int(limit)),
+                (
+                    cutoff,
+                    len(prefix),
+                    prefix,
+                    _DEAD_STATUSES[0],
+                    _DEAD_STATUSES[1],
+                    dead_cutoff,
+                    int(limit),
+                ),
             ).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT surl, status, checked_at FROM verify_cache"
-                " WHERE checked_at <= ? ORDER BY checked_at ASC LIMIT ?",
-                (cutoff, int(limit)),
+                " WHERE checked_at <= ?"
+                "   AND substr(surl, 1, ?) = ?"
+                " ORDER BY checked_at ASC LIMIT ?",
+                (cutoff, len(prefix), prefix, int(limit)),
             ).fetchall()
         out: list[dict] = []
         for surl, status, checked_at in rows:
-            # 缓存键格式：v{CACHE_VERSION}|<resource_key_or_baidu_surl>|<pwd>
-            # （旧库可能残留不带版本前缀的键，拆不出两段就跳过这一条）
+            # 缓存键格式：v{CACHE_VERSION}|<resource_key_or_baidu_surl>|<pwd>（前缀已由 SQL 保证）
             parts = str(surl).split("|")
             if len(parts) < 2 or not parts[1]:
                 continue
@@ -354,18 +365,22 @@ class VerifyCache:
     ) -> int:
         ref_now = time.time() if now is None else float(now)
         cutoff = ref_now - older_than_hours * 3600
+        prefix = f"v{CACHE_VERSION}|"
         if dead_retry_days is not None:
             dead_cutoff = min(cutoff, ref_now - dead_retry_days * 86400)
             row = self.conn.execute(
                 "SELECT COUNT(*) FROM verify_cache"
                 " WHERE checked_at <= ?"
+                "   AND substr(surl, 1, ?) = ?"
                 "   AND (status NOT IN (?, ?) OR checked_at <= ?)",
-                (cutoff, _DEAD_STATUSES[0], _DEAD_STATUSES[1], dead_cutoff),
+                (cutoff, len(prefix), prefix, _DEAD_STATUSES[0], _DEAD_STATUSES[1], dead_cutoff),
             ).fetchone()
         else:
             row = self.conn.execute(
-                "SELECT COUNT(*) FROM verify_cache WHERE checked_at <= ?",
-                (cutoff,),
+                "SELECT COUNT(*) FROM verify_cache"
+                " WHERE checked_at <= ?"
+                "   AND substr(surl, 1, ?) = ?",
+                (cutoff, len(prefix), prefix),
             ).fetchone()
         return int(row[0]) if row else 0
 

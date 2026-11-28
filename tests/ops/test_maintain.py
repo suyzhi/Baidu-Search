@@ -13,11 +13,14 @@ import json
 import os
 import time
 
+import httpx
 import pytest
 
-from pansearch.core.models import Status, VerifyResult
+from pansearch.core.models import RawHit, Status, VerifyResult
 from pansearch.ops import maintain
-from pansearch.verify.cache import VerifyCache
+from pansearch.parsing.dedupe import build_resources
+from pansearch.verify.baidu import BaiduVerifier
+from pansearch.verify.cache import CACHE_VERSION, VerifyCache
 
 
 def make_cache(tmp_path, entries):
@@ -123,6 +126,74 @@ def test_stale_resources_respects_limit(tmp_path):
     cache = make_cache(tmp_path, [(f"baidu:{i:08d}", None, "alive", 100 + i) for i in range(10)])
     _, picked = maintain.stale_resources(cache, older_than_hours=6, limit=3)
     assert len(picked) == 3
+    cache.close()
+
+
+async def test_baidu_rows_written_by_verifier_are_rechecked(tmp_path):
+    """回归（PR #1）：BaiduVerifier 按裸 surl 写缓存（v2|1AbC…|pwd），过期后必须能被挑中并写回同一行。"""
+    surl = "1AbCdEfGhIjKlMnOpQrStUv"
+    cache = VerifyCache(tmp_path / "c.sqlite3", ttl_hours=6)
+    verifier = BaiduVerifier(
+        cfg={"rate_limit_qps": 0, "concurrency": 2, "timeout": 5, "retries": 0},
+        cache=cache,
+    )
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"errno": 0})
+
+    verifier._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier._warmed = True
+    try:
+        res = build_resources([
+            RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/{surl}", pwd="abcd")
+        ])[0]
+        await verifier.verify(res)
+        rows = [r[0] for r in cache.conn.execute("SELECT surl FROM verify_cache")]
+        assert rows == [cache.make_key(surl, "abcd")], "百度缓存键应是裸 surl"
+
+        cache.conn.execute(
+            "UPDATE verify_cache SET checked_at = ?", (time.time() - 48 * 3600,)
+        )
+        cache.conn.commit()
+
+        resources, picked = maintain.stale_resources(cache, older_than_hours=6, limit=10)
+        assert [p["key"] for p in picked] == [f"baidu:{surl}"]
+        assert [(r.url, r.surl, r.pwd) for r in resources] == [
+            (f"https://pan.baidu.com/s/{surl}", surl, "abcd")
+        ]
+
+        # 复验必须写回同一行，否则它会一直卡在队列最前面
+        calls.clear()
+        await verifier.verify(resources[0], use_cache=False)
+        assert calls, "复验应真的发出请求"
+        assert cache.pending_count(6) == 0
+    finally:
+        await verifier._client.aclose()
+        cache.close()
+
+
+def test_old_cache_version_rows_do_not_clog_recheck_window(tmp_path):
+    """回归（PR #1）：旧 CACHE_VERSION 前缀 / 无前缀的行不会再被 put 刷新，不能堵住复验队列。"""
+    limit = 3
+    cache = make_cache(
+        tmp_path,
+        [
+            ("1ALIVE01", None, "alive", 8),
+            ("1ALIVE02", None, "alive", 7),
+        ],
+    )
+    old = time.time() - 24 * 20 * 3600
+    cache.conn.executemany(
+        "INSERT INTO verify_cache (surl, status, checked_at) VALUES (?, 'alive', ?)",
+        [(f"v{CACHE_VERSION - 1}|1OLDVER{i:02d}|", old - i) for i in range(limit * 5)]
+        + [("no-version-prefix", old)],
+    )
+    cache.conn.commit()
+    _, picked = maintain.stale_resources(cache, older_than_hours=6, limit=limit)
+    assert [p["key"] for p in picked] == ["baidu:1ALIVE01", "baidu:1ALIVE02"]
+    assert cache.pending_count(6) == 2
     cache.close()
 
 

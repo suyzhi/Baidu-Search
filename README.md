@@ -133,10 +133,14 @@ pansearch search "三体" --copy 1                # 复制第 1 条结果的链�
 pansearch search "三体" --origins               # 打印来源页面
 
 # 链接校验（支持单条与批量；退出码：0=全活 / 3=含死链 / 2=不支持或未知 / 1=无法识别）
+# 批量自动去重；提取码写在链接 ?pwd= 或文本里，-p 仅限单条；迅雷/UC/123/PikPak/磁力/直链标"不支持"，不算存活
 pansearch verify "https://pan.quark.cn/s/xxx"
 pansearch verify "https://115.com/s/xxx" -p 提取码
-pansearch verify "https://pan.baidu.com/s/1aaa" "https://pan.quark.cn/s/bbb" --json
-pansearch verify --file links.txt               # 逐行批量校验（传 - 从 stdin 读取）
+pansearch verify "https://pan.baidu.com/s/1aaa?pwd=1234" "https://pan.quark.cn/s/bbb"
+pansearch verify "https://pan.baidu.com/s/1aaa" "https://pan.quark.cn/s/bbb" --json            # 纯净 JSON 输出到 stdout
+pansearch verify -f links.txt                   # 任意文本：帖子、聊天记录、一行一个链接都行
+pansearch verify -f out.csv --csv recheck.csv --json recheck.json   # 复验 search / verify 导出的 CSV 或 JSON
+cat links.txt | pansearch verify -f - --alive-only > alive.txt      # stdout 只留存活链接，汇总走 stderr
 
 # 系统只读诊断（离线 <200ms；退出码：0=正常 / 2=告警 / 1=失败）
 pansearch doctor                                # 检查数据库 WAL/FTS、配置、定时任务与资产健康
@@ -600,7 +604,7 @@ pan-sousuo/
 ├── src/pansearch/
 │   ├── core/                         # 基础层：models / config / logging / http（限速与统一 UA）
 │   ├── parsing/                      # 纯解析层（无 I/O）：query / routing / normalize / extract / dedupe
-│   ├── verify/                       # 验活层：cache（TTL + 永久死链）/ base / baidu / services / pool
+│   ├── verify/                       # 验活层：cache（TTL + 永久死链）/ base / baidu / services / pool / batch
 │   ├── index/                        # 本地索引层：text（CJK bigram/IDF）/ parser / store / search / crawler / harvest
 │   ├── catalog/                      # 资源站目录层：store / patterns / probe / health
 │   ├── adapters/                     # 数据源插件层：base / pansou / websearch / telegram / bilibili / btsearch / apisources / sitesearch

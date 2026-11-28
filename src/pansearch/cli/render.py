@@ -18,6 +18,8 @@ from ..core.models import PanType, Resource, Status
 from ..parsing.extract import excerpt
 
 console = Console()
+# 提示 / 进度 / 汇总走 stderr 的场景（verify --alive-only / --json -：stdout 只留纯净输出，方便管道）
+err_console = Console(stderr=True)
 
 STATUS_STYLE = {
     Status.ALIVE: "bold green",
@@ -298,18 +300,20 @@ def export_json(path: Path, outcome, resources: list[Resource]) -> None:
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
-def _csv_cell(value: object) -> str:
-    """防 CSV 公式注入（Excel/Sheets）：= + - @ 或前导制表符/回车统一加单引号前缀。"""
-    text = "" if value is None else str(value)
-    if text and text[0] in _CSV_FORMULA_PREFIXES:
-        return "'" + text
-    return text
+def csv_safe(value: object) -> object:
+    """防 CSV 公式注入（Excel/WPS）：= + - @ 或前导制表符/回车统一加单引号前缀。"""
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+_csv_cell = csv_safe
 
 
 def export_csv(path: Path, resources: list[Resource]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = [
-        {k: _csv_cell(v) for k, v in res.to_row().items()}
+        {k: csv_safe(v) for k, v in res.to_row().items()}
         for res in resources
     ]
     fieldnames = list(rows[0].keys()) if rows else list(CSV_FIELDS)
@@ -368,6 +372,8 @@ __all__ = [
     "build_summary",
     "console",
     "copy_to_clipboard",
+    "csv_safe",
+    "err_console",
     "export_csv",
     "export_json",
     "export_markdown",
