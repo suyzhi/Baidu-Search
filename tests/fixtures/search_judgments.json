@@ -513,5 +513,195 @@
         "grade": 0
       }
     ]
+  },
+  {
+    "query": "流浪地球 2 4K HDR",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "流浪地球 2 4K HDR 杜比视界",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "流浪地球2 4K HDR 原盘",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "流浪地球 4K HDR 杜比视界",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "流浪地球仪 4K 安装指南",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "庆余年 第二季 4K",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "庆余年 S02 4K 全集",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "庆余年 第2季 4K 杜比视界",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "庆余年 第一季 4K",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "繁花 第二季 4K",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "Office 2021 激活",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "Microsoft Office LTSC 2021 激活版",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "Office 2021 专业增强版 激活",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "Office 2019 激活版",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "Windows 11 2021 激活工具",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "周杰伦无损",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "周杰伦 FLAC 无损 专辑合集",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "周傑倫 無損 母带精选",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "周杰伦 MP3 经典合集",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "林俊杰 FLAC 无损合集",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "水果篮子",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "水果篮子 全集 1080p",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "水果篮子 2019 动画完结",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "FL Studio 21 编曲软件",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "逻辑学 教材",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "逻辑学 导论 教材 PDF",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "形式逻辑学 教材 讲义",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "Logic Pro 11 编曲教程",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "沙丘 DV",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "沙丘 4K DV 杜比视界",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "沙丘 4KDV 原盘",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "沙丘 DVD 收藏版",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "黑夏 4K DV",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "三体小说",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "三体 小说 三部曲 EPUB",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "三体全集 小说 精校版",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "三体 电视剧 4K",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "斗破苍穹 小说 全集",
+        "grade": 0
+      }
+    ]
   }
 ]

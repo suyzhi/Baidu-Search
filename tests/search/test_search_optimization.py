@@ -204,9 +204,18 @@ def test_independent_labels_count_missing_and_short_lists():
 
 
 def test_independent_judgment_gate():
-    from scripts.eval.quality_eval import evaluate
+    from scripts.eval.quality_eval import evaluate, run_suites
+
     report = evaluate()
     assert report["summary"]["gate"], report
+    assert report["summary"]["precision"] >= 0.99
+
+    full = run_suites("all")
+    assert full["summary"]["gate"], full
+    assert full["summary"]["suites_passed"] == full["summary"]["suites_total"] == 4
+    for name in ("ranking", "extract", "routing", "config"):
+        sub = run_suites(name)
+        assert sub["summary"]["gate"], (name, sub)
 
 
 def test_word_metric_uses_actual_evaluated_slots():

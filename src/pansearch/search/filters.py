@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..core.config import alias_config, sources_config
 from ..core.models import RawHit, Resource
-from ..parsing.query import MODIFIERS, normalize_text, split_query
+from ..parsing.query import MODIFIERS, normalize_text, split_query, term_present
 
 # 补搜词的最小长度：单字符没有区分度
 MIN_RELAX_TERM_LEN = 2
@@ -47,27 +47,107 @@ def relaxed_queries(kw: str) -> list[str]:
     return [q for q in dict.fromkeys(candidates) if q and q != kw.strip()]
 
 
-def alias_queries(kw: str) -> list[str]:
-    """把查询里的中文俗称替换成实际检索词。
+def _parse_alias_spec(raw: object) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """解析 aliases.yaml 单条配置，向后兼容 list 与 {targets, context, exact_only}。"""
+    if isinstance(raw, dict):
+        raw_targets = raw.get("targets") or []
+        if isinstance(raw_targets, str):
+            raw_targets = [raw_targets]
+        targets = tuple(str(t).strip() for t in raw_targets if str(t).strip())
+        raw_ctx = raw.get("context") or []
+        if isinstance(raw_ctx, str):
+            raw_ctx = [raw_ctx]
+        context = tuple(
+            c for c in (normalize_text(str(x)) for x in raw_ctx) if c
+        )
+        exact_only = bool(raw.get("exact_only", False))
+        return targets, context, exact_only
+    if isinstance(raw, str):
+        t = raw.strip()
+        return ((t,) if t else ()), (), False
+    if isinstance(raw, (list, tuple)):
+        targets = tuple(str(t).strip() for t in raw if str(t).strip())
+        return targets, (), False
+    return (), (), False
+
+
+def _context_matches(other_tokens: list[str], context: tuple[str, ...]) -> bool:
+    if not other_tokens or not context:
+        return False
+    other_text = " ".join(other_tokens)
+    for ctx in context:
+        if ctx in other_tokens or term_present(other_text, ctx):
+            return True
+    return False
+
+
+def alias_queries(kw: str, *, aliases: dict | None = None) -> list[str]:
+    """把查询里的中文俗称替换成实际检索词（按词边界、最长优先、支持语境门控）。
 
     实测「大气合成器」原始命中 0 条，而同一件事搜 "Omnisphere" 能出 20+ 条 ——
     资源站和聚合引擎里只有英文名，中文用户搜的是社区俗称。
     这类替换**不降权**（它是等价替换，不是放宽），命中结果按替换后的词打分。
+
+    词边界 + 语境门控防止「水果篮子 → fl studio篮子」「逻辑学 教材 → logic pro学 教材」
+    「血清合成器 → serum合成器」等子串误触发。
     """
-    aliases = alias_config()
-    if not aliases:
+    alias_map = alias_config() if aliases is None else aliases
+    if not alias_map:
         return []
-    # 先去标点再匹配/替换：「《大气合成器》」「大气合成器!」这类也要能命中别名。
-    low = " ".join(split_query(kw)).casefold()
-    out: list[str] = []
-    for alias, targets in aliases.items():
-        a = str(alias).strip().lower()
-        if not a or a not in low:
+
+    # 先去标点并规范化再按词匹配：「《大气合成器》」「大气合成器!」也能命中别名。
+    tokens = [t for t in (normalize_text(p) for p in split_query(kw)) if t]
+    if not tokens:
+        return []
+    low = " ".join(tokens)
+
+    entries: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]] = []
+    for alias, spec in alias_map.items():
+        a_tokens = tuple(t for t in (normalize_text(p) for p in split_query(str(alias))) if t)
+        targets, context, exact_only = _parse_alias_spec(spec)
+        if not a_tokens or not targets:
             continue
-        for target in targets or []:
-            replaced = low.replace(a, str(target).strip().lower())
-            if replaced and replaced != low:
-                out.append(replaced)
+        entries.append((a_tokens, targets, context, exact_only))
+
+    # 最长优先：例如「血清合成器」「xfer serum」先于「血清」匹配，避免重复生成残缺串
+    entries.sort(key=lambda item: (-len(item[0]), -len(" ".join(item[0]))))
+
+    covered: set[int] = set()
+    out: list[str] = []
+    n_tok = len(tokens)
+    for a_tokens, targets, context, exact_only in entries:
+        span_len = len(a_tokens)
+        if span_len > n_tok:
+            continue
+        for i in range(n_tok - span_len + 1):
+            span = set(range(i, i + span_len))
+            if span & covered:
+                continue
+            if tuple(tokens[i : i + span_len]) != a_tokens:
+                continue
+            other_tokens = [tok for idx, tok in enumerate(tokens) if idx not in span]
+            if context or exact_only:
+                other_subjects = [
+                    tok for tok in other_tokens if tok not in MODIFIERS and not tok.isdigit()
+                ]
+                has_ctx = _context_matches(other_tokens, context)
+                is_bare = len(other_subjects) == 0
+                if context and exact_only:
+                    allowed = has_ctx or is_bare
+                elif context:
+                    allowed = has_ctx
+                else:
+                    allowed = is_bare
+                if not allowed:
+                    continue
+            covered.update(span)
+            for target in targets:
+                norm_target = normalize_text(target)
+                if not norm_target:
+                    continue
+                replaced = " ".join([*tokens[:i], norm_target, *tokens[i + span_len :]]).strip()
+                if replaced and replaced != low:
+                    out.append(replaced)
     return list(dict.fromkeys(out))
 
 

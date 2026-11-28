@@ -167,3 +167,76 @@ def test_default_sites_include_vst_sources():
     for site in DEFAULT_SITES:
         assert "{q}" in site["search"]
         assert site["result_re"]
+
+
+def test_relevance_gate_rejects_modifier_only_noise():
+    assert SiteSearchAdapter._relevant("IDM 破解版", "MATLAB 破解") is False
+    assert SiteSearchAdapter._relevant("剪映 4K 教程", "沙丘 4K") is False
+    assert SiteSearchAdapter._relevant("周傑倫 無損 專輯", "周杰伦 无损") is True
+
+
+async def test_sitesearch_records_http_and_connect_errors_and_closes_health():
+    """HTTP 非 200 与 ConnectError 必须累计到 SiteHealth.fails，触发自动冷却淘汰，且 aclose() 释放连接。"""
+    import sqlite3
+
+    def failing(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "err500" in url:
+            return httpx.Response(500, text="server error")
+        raise httpx.ConnectError("refused")
+
+    sites = [
+        {"name": "err500", "search": "https://err500.example/?s={q}",
+         "result_re": r"https://err500\.example/[a-z]+/"},
+        {"name": "down", "search": "https://down.example/?s={q}",
+         "result_re": r"https://down\.example/[a-z]+/"},
+    ]
+    a = make_adapter(sites=sites, health_tracking=True)
+    health = a._health
+    assert health is not None
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing)) as client:
+        for _ in range(6):
+            await a.search("Serum", client)
+
+    recs = health.records()
+    assert recs["err500.example"]["fails"] == 6
+    assert "HTTP 500" in (recs["err500.example"]["last_error"] or "")
+    assert recs["down.example"]["fails"] == 6
+    assert "ConnectError" in (recs["down.example"]["last_error"] or "")
+    assert {"err500.example", "down.example"} <= health.disabled()
+
+    await a.aclose()
+    assert a._health is None
+    await a.aclose()  # 幂等
+    with pytest.raises(sqlite3.ProgrammingError):
+        health.conn.execute("SELECT 1")
+
+
+async def test_select_sites_demotes_chronic_zero_hit_sites(monkeypatch):
+    """attempts >= 20 且 hits == 0 的长期空转站必须排在有产出站之后。"""
+    from pansearch.adapters import sitesearch as mod
+    from pansearch.catalog import SiteEntry
+
+    catalog = [
+        SiteEntry(name="chronic_zero", domain="zero.example",
+                  search="https://zero.example/?s={q}",
+                  result_re=r"https://zero\.example/[a-z]+/",
+                  verticals=["audio-tool"], verified=True, note="yield=10"),
+        SiteEntry(name="productive", domain="good.example",
+                  search="https://good.example/?s={q}",
+                  result_re=r"https://good\.example/[a-z]+/",
+                  verticals=["audio-tool"], verified=True, note="yield=2"),
+    ]
+    monkeypatch.setattr(mod, "load_catalog", lambda *a, **k: catalog)
+
+    a = make_adapter(health_tracking=True)
+    try:
+        for _ in range(20):
+            a._health.record("zero.example", 0)
+        for _ in range(6):
+            a._health.record("good.example", 4)
+        picked = [e.name for e in a.select_sites("Serum 合成器")]
+        assert picked == ["productive", "chronic_zero"]
+    finally:
+        await a.aclose()

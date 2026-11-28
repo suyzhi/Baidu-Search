@@ -161,9 +161,10 @@ async def test_single_api_failure_is_isolated():
 
 
 def test_shipped_api_config_is_valid():
-    from pansearch.adapters.apisources import _load_apis
+    from pansearch.adapters.apisources import _load_apis, load_apis
 
-    apis = _load_apis()
+    assert _load_apis is load_apis
+    apis = load_apis()
     assert apis, "config/apis.yaml 里的 API 都不可用？"
     for api in apis:
         name = api.get("name")
@@ -180,6 +181,37 @@ def test_shipped_api_config_is_valid():
             assert api.get("items"), name
             assert api.get("link") or api.get("link_template"), name
         assert api.get("vertical"), name
+
+
+async def test_post_body_json_escapes_special_characters():
+    """POST body 里的 {q} 必须做 JSON 转义，避免引号/反斜杠破坏请求体。"""
+    import json
+
+    captured: list[dict] = []
+
+    def post_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=[
+            {"title": "Result", "url_public_html": "https://figshare.com/articles/1"}
+        ])
+
+    a = ApiSourcesAdapter({"apis": [{
+        "name": "figshare",
+        "vertical": "academic",
+        "method": "POST",
+        "url": "https://api.figshare.test/v2/articles/search",
+        "body": '{"search_for": "{q}", "page_size": 10}',
+        "format": "json",
+        "items": "$",
+        "title": "title",
+        "link": "url_public_html",
+    }]})
+    kw = 'machine "learning" \\ paper'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(post_handler)) as client:
+        hits = await a.search(kw, client)
+
+    assert len(hits) == 1
+    assert captured == [{"search_for": kw, "page_size": 10}]
 
 
 def test_direct_pan_type_is_registered():

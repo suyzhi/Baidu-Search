@@ -60,12 +60,68 @@ def test_magnet_title_returns_none_without_dn():
 
 
 def test_row_titles_map_magnet_to_row_anchor_text():
-    """dmhy 的 magnet 里 dn= 是空的，标题只能从同一行取。"""
+    """dmhy 的 magnet 里 dn= 是空的，标题只能从同一行取，且按小写 btih 建索引。"""
     titles = row_titles(prepare_html(DMHY_PAGE))
-    key = next(iter(titles))
-    assert key.startswith("magnet:")
-    assert H2.lower() in key.lower()
-    assert titles[key].startswith("[GM-Team]")
+    assert H2.lower() in titles
+    assert titles[H2.lower()].startswith("[GM-Team]")
+
+
+def test_btih_row_title_lookup_survives_magnet_truncation():
+    """MAGNET_RE 在括号处截断磁力串时，按 btih 仍能正确找到同一行标题。"""
+    html = f"""
+    <html><body><table>
+    <tr><td><a href="/topics/view/9">[字幕组] 沙丘 2 (4K HDR)</a></td>
+        <td><a href="magnet:?xt=urn:btih:{H2}&amp;tr=udp://t.example/(parens)">M</a></td></tr>
+    </table></body></html>
+    """
+    a = make_adapter()
+    hits = a._extract(html, "dmhy", "https://share.dmhy.org/")
+    assert len(hits) == 1
+    assert hits[0].title == "[字幕组] 沙丘 2 (4K HDR)"
+
+
+async def test_btsearch_detail_page_applies_relevance_gate_and_cfg_float():
+    """_one_page 必须过主题相关性闸门，且 site.timeout=0 走 cfg_float 不被回退吃掉。"""
+    seen_timeouts: list[float | None] = []
+
+    def detail_router(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(request.extensions.get("timeout", {}).get("read"))
+        url = str(request.url)
+        if "/search" in url:
+            return httpx.Response(
+                200,
+                text='<a href="https://bt.test/topic/good">1</a>'
+                     '<a href="https://bt.test/topic/noise">2</a>',
+            )
+        if "/topic/good" in url:
+            return httpx.Response(
+                200,
+                text=f"<html><head><title>沙丘 4K HDR</title></head>"
+                     f"<body>magnet:?xt=urn:btih:{H1}</body></html>",
+            )
+        return httpx.Response(
+            200,
+            text=f"<html><head><title>最新电影 4K 合集</title></head>"
+                 f"<body>magnet:?xt=urn:btih:{H2}</body></html>",
+        )
+
+    a = make_adapter(
+        page_timeout=9.0,
+        sites=[{
+            "name": "bt",
+            "search": "https://bt.test/search?q={q}",
+            "detail_re": r"https://bt\.test/topic/[a-z]+",
+            "verticals": ["movie"],
+            "timeout": 0,
+        }],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(detail_router)) as client:
+        hits = await a.search("沙丘 4K", client)
+
+    urls = [h.url for h in hits]
+    assert any(H1 in u for u in urls)
+    assert not any(H2 in u for u in urls), "只命中 4K 修饰词的无关详情页必须被拦截"
+    assert seen_timeouts[0] == 0.0, "site.timeout=0 不得被 or page_timeout 吞掉"
 
 
 # ---------------------------------------------------------------- 垂直路由

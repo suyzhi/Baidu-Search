@@ -254,3 +254,199 @@ async def test_cache_restores_title_and_password_from_url(tmp_path):
         cache.close()
     baidu = build_resources([RawHit(source="s", kind="tg", url="https://pan.baidu.com/s/1abc?pwd=1234")])[0]
     assert baidu.pwd == "1234"
+
+
+# ---------------------------------------------------------------- WebSearch 适配器
+async def test_websearch_searxng_json_page_title_gate_and_cooldown():
+    from pansearch.adapters.websearch import WebSearchAdapter
+
+    assert WebSearchAdapter.primary_only is True
+
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requests.append(url)
+        if "searx.test" in url:
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "results": [
+                        {
+                            "title": "沙丘 2 4K HDR 百度网盘",
+                            "url": "https://pan.baidu.com/s/1SEARX1",
+                            "content": "提取码：ab12",
+                        },
+                        {
+                            "title": "讨论帖",
+                            "url": "https://forum.example.org/thread/good",
+                            "content": "点此查看详情",
+                        },
+                        {
+                            "title": "无关帖",
+                            "url": "https://forum.example.org/thread/noise",
+                            "content": "点此查看详情",
+                        },
+                    ]
+                },
+            )
+        if "limited.test" in url:
+            return httpx.Response(429, text="rate limited")
+        if "/thread/good" in url:
+            return httpx.Response(
+                200,
+                text="<html><head><title>沙丘 2 4K 资源分享</title></head>"
+                     "<body>https://pan.quark.cn/s/goodpage1</body></html>",
+            )
+        if "/thread/noise" in url:
+            return httpx.Response(
+                200,
+                text="<html><head><title>今日热门 4K 汇总</title></head>"
+                     "<body>https://pan.quark.cn/s/noisepage1</body></html>",
+            )
+        return httpx.Response(404)
+
+    adapter = WebSearchAdapter({
+        "engines": {
+            "searxng": "http://searx.test/search?q={q}&format=json",
+            "limited": "http://limited.test/search?q={q}",
+        },
+        "templates": ["{kw}"],
+        "rate_limit_qps": 0,
+        "fetch_result_pages": True,
+        "max_pages": 6,
+        "cooldown_seconds": 60,
+    })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        hits = await adapter.search("沙丘 4K", client)
+        # 第二次调用时 limited 仍在冷却期内，不得被清空重打
+        await adapter.search("沙丘 4K", client)
+
+    by_url = {h.url: h for h in hits}
+    assert "https://pan.baidu.com/s/1SEARX1" in by_url
+    assert by_url["https://pan.baidu.com/s/1SEARX1"].title == "沙丘 2 4K HDR 百度网盘"
+    assert by_url["https://pan.baidu.com/s/1SEARX1"].pwd == "ab12"
+    assert "https://pan.quark.cn/s/goodpage1" in by_url
+    assert by_url["https://pan.quark.cn/s/goodpage1"].title == "沙丘 2 4K 资源分享"
+    assert "https://pan.quark.cn/s/noisepage1" not in by_url, "不含核心主题词的内容页必须被过滤"
+    assert sum(1 for u in requests if "limited.test" in u) == 1, "429 冷却状态必须跨调用保持"
+
+
+# ---------------------------------------------------------------- Telegram 适配器
+async def test_telegram_read_only_missing_db_and_exports(tmp_path, monkeypatch):
+    import pansearch.adapters.telegram as tg_mod
+
+    assert "asyncio" not in tg_mod.__all__
+    assert "ensure_index" not in tg_mod.__all__
+
+    # 1. 不存在的 DB 文件：_lookup 捕获 FileNotFoundError 并触发 auto_index
+    missing_path = tmp_path / "missing.sqlite3"
+    seeded = False
+
+    async def fake_seed():
+        nonlocal seeded
+        seeded = True
+        idx = TgIndex(missing_path)
+        idx.upsert([message(1, "沙丘 4K HDR")])
+        idx.close()
+
+    adapter = TelegramAdapter({"index_path": str(missing_path), "auto_index": True})
+    monkeypatch.setattr(adapter, "_seed", fake_seed)
+    hits = await adapter.search("沙丘", None)
+    assert seeded is True
+    assert len(hits) == 1
+
+    # 2. 已存在 DB：只读查询可在另一个写连接持有 BEGIN IMMEDIATE 时并发成功
+    writer = TgIndex(missing_path)
+    try:
+        writer.conn.execute("BEGIN IMMEDIATE")
+        rows, empty = adapter._lookup("沙丘")
+        assert empty is False and len(rows) == 1
+        writer.conn.rollback()
+    finally:
+        writer.close()
+
+
+async def test_telegram_interrupts_sqlite_on_cancel(tmp_path, monkeypatch):
+    path = tmp_path / "tg.sqlite3"
+    idx = TgIndex(path)
+    idx.upsert([message(1, "沙丘 4K HDR")])
+    idx.close()
+
+    started = asyncio.Event()
+    interrupted = False
+    orig_search = TgIndex.search
+    orig_interrupt = TgIndex.interrupt
+
+    def slow_search(self, kw, limit=500):
+        started.set()
+        import time
+        for _ in range(100):
+            if interrupted:
+                return []
+            time.sleep(0.01)
+        return orig_search(self, kw, limit=limit)
+
+    def tracked_interrupt(self):
+        nonlocal interrupted
+        interrupted = True
+        return orig_interrupt(self)
+
+    monkeypatch.setattr(TgIndex, "search", slow_search)
+    monkeypatch.setattr(TgIndex, "interrupt", tracked_interrupt)
+
+    adapter = TelegramAdapter({"index_path": str(path), "auto_index": False})
+    task = asyncio.create_task(adapter.search("沙丘", None))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert interrupted is True
+
+
+def test_telegram_local_title_bare_domain_magnet_and_mirror_fallback():
+    # 1. 裸域名链接 + 前置裸域名边界
+    bare_text = "会声会影 pan.baidu.com/s/1AAA SolidWorks教程 pan.baidu.com/s/1BBB"
+    assert TelegramAdapter._local_title(bare_text, "https://pan.baidu.com/s/1BBB", "SolidWorks") == "SolidWorks教程"
+
+    # 2. 前置磁力链接边界
+    mag_text = (
+        "软件A magnet:?xt=urn:btih:0F0F45F06F13C55DF3384E4253FA6F69E99B73DF "
+        "软件B https://pan.quark.cn/s/bbb001"
+    )
+    assert TelegramAdapter._local_title(mag_text, "https://pan.quark.cn/s/bbb001", "软件B") == "软件B"
+
+    # 3. 多镜像帖防失联/宣传短文案回退到消息头部，不再被判无关
+    mirror_text = (
+        "沙丘2 (2024) 4K HDR 夸克：https://pan.quark.cn/s/aaa001 "
+        "(手机转存防失联) 百度：https://pan.baidu.com/s/1bbb001"
+    )
+    hits = TelegramAdapter._to_hits([{
+        "channel": "movies",
+        "msg_id": 1,
+        "text": mirror_text,
+        "links": [
+            {"url": "https://pan.quark.cn/s/aaa001"},
+            {"url": "https://pan.baidu.com/s/1bbb001"},
+        ],
+    }], "沙丘 2")
+    baidu_hit = next(h for h in hits if "1bbb001" in h.url)
+    assert "沙丘2" in (baidu_hit.title or "")
+
+    promo_text = (
+        "沙丘2 (2024) 4K HDR 夸克：https://pan.quark.cn/s/aaa002 "
+        "新用户领1T空间 百度：https://pan.baidu.com/s/1bbb002"
+    )
+    hits2 = TelegramAdapter._to_hits([{
+        "channel": "movies",
+        "msg_id": 2,
+        "text": promo_text,
+        "links": [
+            {"url": "https://pan.quark.cn/s/aaa002"},
+            {"url": "https://pan.baidu.com/s/1bbb002"},
+        ],
+    }], "沙丘 2")
+    baidu_hit2 = next(h for h in hits2 if "1bbb002" in h.url)
+    assert "沙丘2" in (baidu_hit2.title or "")

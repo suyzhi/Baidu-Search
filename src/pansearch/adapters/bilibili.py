@@ -38,7 +38,7 @@ import httpx
 from ..core.config import cfg_bool, cfg_float, cfg_int
 from ..parsing.extract import extract_from_text
 from ..core.models import RawHit
-from ..parsing.query import query_terms
+from ..parsing.query import query_info, query_terms, term_present
 from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
@@ -265,21 +265,23 @@ class BilibiliAdapter(Adapter):
             # 这条来自资源模板（"{kw} 百度网盘"），同一视频在原始词下也会出现，
             # 这里给它加权，保证"按资源意图召回的视频"先被跟详情。
             score += 2.0
-        score += 0.5 * sum(1 for t in query_terms(kw) if t in text.lower())
+        score += 0.5 * sum(1 for t in query_terms(kw) if term_present(text, t))
         return score
 
     @staticmethod
     def _relevant(text: str | None, kw: str) -> bool:
-        """简介/标题里至少要出现一个查询词才值得跟进。
+        """简介/标题里至少要出现一个核心主题词才值得跟进（跳过纯画质/通用修饰词）。
 
-        没有这道闸门会把 B 站"猜你喜欢"式的不相关视频全抓一遍：
-        搜「Omnisphere」时首页混进来的编曲教程、软件下载视频都带网盘链接，
-        收进来会把结果质量拉低，还白烧掉详情预算。
+        没有这道闸门会把 B 站"猜你喜欢"或仅命中 "4K/破解" 的无关视频全抓一遍：
+        搜「沙丘 4K」时「剪映 4K 教程」就会白烧掉详情与评论区预算。
         """
         if not text:
             return False
-        low = text.lower()
-        return any(t in low for t in query_terms(kw))
+        info = query_info(kw)
+        terms = info.required or info.terms
+        if not terms:
+            return False
+        return any(term_present(text, t) for t in terms)
 
     def _hits_from_video(self, item: dict, kw: str, *, stage: str) -> list[RawHit]:
         """把一条视频的**搜索结果字段**里的链接抽出来（不发额外请求）。"""
@@ -364,14 +366,13 @@ class BilibiliAdapter(Adapter):
                 texts = self._comment_texts(payload)
                 if not texts:
                     break
-                for text, author in texts:
+                for text, _author in texts:
                     hits += extract_from_text(
                         text,
                         source="bili-comment",
                         kind=self.kind,
                         origin=url,
                         title=title or None,
-                        size=author or None,
                     )
         return hits
 
@@ -441,3 +442,6 @@ class BilibiliAdapter(Adapter):
         self.last_stats["hits_total"] = len(hits)
         self.last_stats["hits_from_detail"] = len(hits) - self.last_stats["hits_from_search"]
         return hits
+
+
+__all__ = ["API", "BilibiliAdapter", "DEFAULT_TEMPLATES", "UA", "WBI_TAB"]

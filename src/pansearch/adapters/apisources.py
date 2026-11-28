@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import html as html_mod
+import json
 import re
 import time
 import urllib.parse
@@ -23,24 +24,31 @@ from typing import Any
 import httpx
 
 from ..core.http import DEFAULT_UA
-from ..core.config import CONFIG_DIR, cfg_float
+from ..core.config import CONFIG_DIR, cfg_float, config_dir
 from ..core.models import RawHit
 from ..parsing.routing import classify
 from .base import Adapter, publish_hits, register
 
 UA = DEFAULT_UA
+_INITIAL_CONFIG_DIR = CONFIG_DIR
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
 _TAG_RE = re.compile(r"<{tag}[^>]*>(.*?)</{tag}>", re.I | re.S)
 
 
-def _load_apis() -> list[dict]:
+def load_apis() -> list[dict]:
+    """读取 config/apis.yaml 中启用的公开 API 定义。"""
     import yaml
 
-    path = CONFIG_DIR / "apis.yaml"
+    base = CONFIG_DIR if CONFIG_DIR != _INITIAL_CONFIG_DIR else config_dir()
+    path = base / "apis.yaml"
     if not path.exists():
         return []
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return [a for a in (data.get("apis") or []) if a.get("enabled", True)]
+
+
+# 向后兼容别名（供历史调用方平滑迁移到公开的 load_apis）
+_load_apis = load_apis
 
 
 def dig(obj: Any, path: str | None) -> Any:
@@ -212,7 +220,7 @@ class ApiSourcesAdapter(Adapter):
 
     @property
     def apis(self) -> list[dict]:
-        return self.cfg.get("apis") or _load_apis()
+        return self.cfg.get("apis") or load_apis()
 
     def select_apis(self, kw: str) -> list[dict]:
         verticals = set(classify(kw))
@@ -269,7 +277,9 @@ class ApiSourcesAdapter(Adapter):
         method = str(api.get("method") or "get").upper()
         try:
             if method == "POST":
-                payload = str(api.get("body") or "{}").replace("{q}", kw)
+                # 对 kw 做 JSON 字符串转义，避免查询含引号/反斜杠时破坏 JSON body
+                escaped_kw = json.dumps(kw, ensure_ascii=False)[1:-1]
+                payload = str(api.get("body") or "{}").replace("{q}", escaped_kw)
                 headers.setdefault("Content-Type", "application/json")
                 resp = await client.post(url, content=payload.encode("utf-8"),
                                          timeout=cfg_float(api, "timeout", 15),
@@ -293,7 +303,7 @@ class ApiSourcesAdapter(Adapter):
                     continue
                 hits.append(RawHit(source=f"api:{name}", kind="api", url=link,
                                    title=title or None, origin=url))
-            return hits
+            return publish_hits(hits)
 
         for item in parse_items(resp.text, api):
             link = build_link(item, api)
@@ -309,3 +319,15 @@ class ApiSourcesAdapter(Adapter):
                 )
             )
         return publish_hits(hits)
+
+
+__all__ = [
+    "ApiSourcesAdapter",
+    "UA",
+    "build_link",
+    "build_title",
+    "dig",
+    "dig_list",
+    "load_apis",
+    "parse_items",
+]

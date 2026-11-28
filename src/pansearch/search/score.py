@@ -9,7 +9,16 @@ from functools import lru_cache
 
 from ..core.config import cfg_float, pan_priority, scoring_cfg
 from ..core.models import PanType, Resource, Status
-from ..parsing.query import matching_text, normalize_text, query_info, query_terms, subject_terms, term_present
+from ..parsing.query import (
+    MODIFIERS,
+    matching_text,
+    normalize_text,
+    query_info,
+    query_terms,
+    season_number,
+    subject_terms,
+    term_present,
+)
 from ..index.text import term_idf
 
 
@@ -42,23 +51,133 @@ def anchor_term(kw: str) -> str:
     return terms[0] if terms else ""
 
 
-def _matched_terms(title: str, terms: list[str]) -> int:
-    """统计标题命中了几个查询词。
+# 纯中文主题词的保守复合词续接守卫：
+# 识别「沙丘鹤」「流浪地球仪」这类被粘在更长复合名词里的假命中，
+# 同时不误伤「沙丘2」「沙丘预言」「三体全集」「三体电视剧」「龙珠完全版」等合法续接。
+_PURE_CJK_TERM_RE = re.compile(r"[\u3400-\u9fff]{2,}")
+_CJK_SAFE_FOLLOW = frozenset(
+    # 版本 / 分集 / 载体 / 类型
+    "全第版集部季片剧影曲歌书图漫动番广有"
+    # 网盘 / 分享 / 下载
+    "网盘云链夸百阿迅天移磁资合整打下免分"
+    # 画质 / 音质 / 字幕 / 剪辑 / 典藏
+    "高超蓝原杜无母中简繁国粤双内未加导修完更珍典精纪特限"
+    # 软件 / 教程 / 资料 / 学科
+    "破激注绿便安汉正官专旗手电零入初进基自系教课视音频软插素模预论文件题笔讲答考习解设"
+    "实算指宝经秘攻心框开项案面刷复冲押真英日韩美港台欧配主演唱现套礼周壁头表脚工助生播读翻转压"
+    # 连接词 / 衍生 / 续作
+    "之的与和及或篇传记录外前后续新大小老重终总"
+)
+# 标题中的季数表达：第二季 / 第2季 / 第02季 / S02 / S2 / S02E01
+_TITLE_SEASON_RE = re.compile(
+    r"(?:第[一二两三四五六七八九十百零〇\d]+季|(?<![a-z0-9])s0?(\d{1,2})(?:(?![a-z0-9])|(?=e\d{1,3}(?![a-z0-9]))))",
+    re.I,
+)
+_TERM_SEPARATORS = (
+    r"\s,，、/|·:：;；!！?？.。…—–～~"
+    r"()（）\[\]【】{}｛｝<>《》〈〉「」『』"
+    r"“”‘’\"'`^_-"
+)
 
-    数字词要**紧贴前一个词**才算命中（"沙丘2" / "沙丘 2"）。
-    否则「沙丘 2」里的 "2" 会在 "2026"、"1080p" 里到处命中，
-    让「奥古利亚沙丘」「沙丘荒原」「沙丘鹤」和真正的「沙丘2部合集」
-    全都算"全词命中" —— 实测这些不相关结果就是这样挤进前排的。
+
+@lru_cache(maxsize=4096)
+def _local_term_pattern(term: str) -> re.Pattern[str]:
+    if re.search(r"[\u3400-\u9fff]", term):
+        pattern = f"[{_TERM_SEPARATORS}]*".join(re.escape(ch) for ch in term)
+        if term[-1:].isdigit():
+            pattern += r"(?!\d)"
+        return re.compile(pattern)
+    if re.fullmatch(r"[a-z][a-z0-9+#]*", term):
+        return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z+#])")
+    return re.compile(re.escape(term))
+
+
+def _is_cjk(ch: str) -> bool:
+    return "\u3400" <= ch <= "\u9fff"
+
+
+def _subject_present(title: str, term: str) -> bool:
+    """主题词匹配：对纯中文主题词增加保守的复合词续接检查。"""
+    norm_term = normalize_text(term)
+    if not norm_term:
+        return False
+    if norm_term in MODIFIERS or not _PURE_CJK_TERM_RE.fullmatch(norm_term):
+        return term_present(title, norm_term)
+    norm_title = matching_text(title)
+    if not norm_title:
+        return False
+    for m in _local_term_pattern(norm_term).finditer(norm_title):
+        end = m.end()
+        if end >= len(norm_title):
+            return True
+        nxt = norm_title[end]
+        if not _is_cjk(nxt) or nxt in _CJK_SAFE_FOLLOW:
+            return True
+    return False
+
+
+def _title_has_season(title: str, target: int) -> bool:
+    """检查标题里是否包含等价季数（第二季 ≡ 第2季 ≡ S02 ≡ S2 ≡ S02E01）。"""
+    for m in _TITLE_SEASON_RE.finditer(title):
+        if m.group(1) is not None:
+            if int(m.group(1)) == target:
+                return True
+        elif season_number(m.group(0)) == target:
+            return True
+    return False
+
+
+def _sequel_match(title: str, prev: str, digit: str) -> bool:
+    pat = _local_term_pattern(prev).pattern
+    return bool(re.search(pat + r"[\s:：._-]*" + re.escape(digit) + r"(?!\d)", title))
+
+
+def _term_match_detail(title: str, terms: list[str]) -> tuple[int, bool]:
+    """统计标题命中的查询词数，并标记是否缺失显式续集编号或季数。
+
+    1. 4 位年份/版本号（如 Office 2021、2077）使用独立数字边界 `(?<!\\d)term(?!\\d)`，
+       允许中间夹入产品后缀（如 `Microsoft Office LTSC 2021`）。
+    2. 1-3 位续集编号仍需紧贴前词，防止「沙丘 2」误中 `2026`/`1080p`。
+    3. 季数词通过 `season_number()` 做跨写法等价匹配（第二季 ≡ 第2季 ≡ S02 ≡ S2）。
     """
     matched = 0
+    missing_sequel_or_season = False
     for i, term in enumerate(terms):
+        if term.isdigit() and len(term) == 4:
+            if re.search(r"(?<!\d)" + re.escape(term) + r"(?!\d)", title):
+                matched += 1
+            continue
         if term.isdigit() and i > 0:
             prev = terms[i - 1]
-            if re.search(re.escape(prev) + r"[\s:：._-]*" + re.escape(term) + r"(?!\d)", title):
+            hit = _sequel_match(title, prev, term)
+            if not hit and prev in MODIFIERS:
+                for back in range(i - 2, -1, -1):
+                    if terms[back] not in MODIFIERS and not terms[back].isdigit():
+                        hit = _sequel_match(title, terms[back], term)
+                        break
+            if hit:
+                matched += 1
+            elif len(term) <= 2:
+                missing_sequel_or_season = True
+            continue
+        snum = season_number(term)
+        if snum is not None:
+            if _title_has_season(title, snum) or term_present(title, term):
+                matched += 1
+            else:
+                missing_sequel_or_season = True
+            continue
+        if term not in MODIFIERS and _PURE_CJK_TERM_RE.fullmatch(term):
+            if _subject_present(title, term):
                 matched += 1
         elif term_present(title, term):
             matched += 1
-    return matched
+    return matched, missing_sequel_or_season
+
+
+def _matched_terms(title: str, terms: list[str]) -> int:
+    """统计标题命中了几个查询词。"""
+    return _term_match_detail(title, terms)[0]
 
 
 @lru_cache(maxsize=32768)
@@ -69,16 +188,21 @@ def _title_relevance(title: str, kw: str) -> float:
         return 1.0
     if not title:
         return 0.3
-    matched = _matched_terms(title, terms)
+    matched, missing_sequel_or_season = _term_match_detail(title, terms)
     # 多个具体主题共同定义意图。最高 IDF 只能用来检索，不能用一个
     # learning 代替 machine learning，也不能用“合成器”代替 Serum。
-    subject_present = (all(term_present(title, t) for t in info.required)
+    subject_present = (all(_subject_present(title, t) for t in info.required)
                        if info.required else bool(matched))
     if matched == len(terms):
         return 1.0 if title.startswith(terms[0]) else 0.95
     if not subject_present:
         return round(0.15 + 0.25 * matched / len(terms), 4) if matched else 0.1
-    return round(0.45 + 0.55 * matched / len(terms), 4)
+    rel = round(0.45 + 0.55 * matched / len(terms), 4)
+    # 查询明确指定了续集号或季数但标题缺失时，压回 Tier 1（<0.85），
+    # 避免「流浪地球 4K HDR」和「流浪地球 2 4K HDR」共享最高档。
+    if missing_sequel_or_season:
+        rel = min(rel, 0.84)
+    return rel
 
 
 def _relevance_single(res: Resource, kw: str, *, title: str | None = None) -> float:
@@ -112,7 +236,7 @@ def confidently_irrelevant(res: Resource, kw: str) -> bool:
     queries = _queries(res, kw)
     for q in queries:
         required = query_info(q).required
-        if not required or any(all(term_present(t, term) for term in required) for t in informative):
+        if not required or any(all(_subject_present(t, term) for term in required) for t in informative):
             return False
     # 中文名称可能对应尚未配置的英文译名；只能标成低相关，不能判定无关。
     if any(re.search(r"[\u3400-\u9fff]", t) for t in query_info(kw).required):
@@ -219,14 +343,87 @@ _WORK_NOISE = re.compile(r"[\W_]+")
 # 只比较标题规范化后的前这么多个字：转发时常在末尾加网盘名/频道署名/链接说明
 WORK_KEY_CHARS = 48
 
+_WORK_LEAD_DECOR = re.compile(
+    r"^[\s\U00010000-\U0010ffff\u2600-\u27bf\ufe0f•·\-—–_=|｜:：/\\!！?？]+"
+)
+_WORK_LEAD_LIST = re.compile(r"^\d{1,3}[.、)）]\s*")
+_WORK_LEAD_HASH = re.compile(r"^(?:#[^\s#【】\[\]()（）]+(?:\s+|$))+")
+_WORK_LEAD_BRACKET = re.compile(r"^(?:【([^】]{1,16})】|\[([^\]]{1,16})\])\s*")
+_WORK_KEEP_TAG = re.compile(
+    r"(?:4k|8k|2160p|1080p|720p|remux|hdr|sdr|更新至|第\d+集|全\d+集|s\d{1,2}e\d+)",
+    re.I,
+)
+_WORK_LEAD_PROMO = re.compile(
+    r"^(?:强烈推荐|热播推荐|每日推荐|精品推荐|精选推荐|热门资源|最新分享|重磅推荐|力荐|推荐|置顶|分享|搬运|转存)"
+    r"(?=[\s:：!！\U00010000-\U0010ffff\u2600-\u27bf【\[])"
+)
+_WORK_LEAD_LABEL = re.compile(
+    r"^(?:资源名称|资源名|名称简介|电影名|影片名|作品名|专辑名|文件名|名称|片名|剧名|书名|资源|标题)\s*[:：]\s*"
+)
+_WORK_TRAIL_AT = re.compile(r"(?:\s+@[a-z0-9_]{3,})+\s*$", re.I)
+_WORK_TRAIL_PROMO = re.compile(
+    r"(?:[\s\-—|/｜•·,，。()（）【】\[\]]*"
+    r"(?:手机转存防失联|转存防失联|失效不补|防失联|欢迎关注[^\s]*|关注频道[^\s]*|更多资源[^\s]*|"
+    r"(?:百度|夸克|阿里|迅雷|天翼|移动|115|123|uc)?(?:网盘|云盘)(?:资源)?(?:分享|转存|下载|链接|地址|合集|搬运|整理|首发)?|"
+    r"(?:网盘|云盘)?(?:资源)?(?:分享|转存|搬运|整理|首发))(?=\s|$))+$",
+    re.I,
+)
+_WORK_2160P_RE = re.compile(r"(?<![a-z0-9])2160p(?![a-z0-9])", re.I)
+_WORK_SEASON_RE = re.compile(
+    r"(?:第([一二两三四五六七八九十百零〇\d]+)季|(?<![a-z0-9])s0?(\d{1,2})(?![a-z0-9]))",
+    re.I,
+)
+
+
+def _normalize_work_title(raw: str) -> str:
+    text = matching_text(raw).strip()
+    if not text:
+        return ""
+    # 剥离 TG 转发常见前缀（标签 / #话题 / 推荐语 / 名称： / 列表编号 / emoji）
+    for _ in range(8):
+        prev = text
+        text = _WORK_LEAD_DECOR.sub("", text)
+        text = _WORK_LEAD_HASH.sub("", text)
+        bm = _WORK_LEAD_BRACKET.match(text)
+        if bm:
+            inner = (bm.group(1) or bm.group(2) or "").strip()
+            rest = text[bm.end():]
+            if len(rest.strip()) >= 4 and not _WORK_KEEP_TAG.search(inner):
+                text = rest
+        text = _WORK_LEAD_PROMO.sub("", text)
+        text = _WORK_LEAD_DECOR.sub("", text)
+        text = _WORK_LEAD_LABEL.sub("", text)
+        lm = _WORK_LEAD_LIST.match(text)
+        if lm and len(text[lm.end():].strip()) >= 4:
+            text = text[lm.end():]
+        text = text.strip()
+        if text == prev:
+            break
+
+    # 剥离尾部频道署名与网盘分享宣传语（保留主干 >=4 字符时才剥）
+    stripped = _WORK_TRAIL_AT.sub("", text).strip()
+    stripped = _WORK_TRAIL_PROMO.sub("", stripped).strip()
+    if len(_WORK_NOISE.sub("", stripped)) >= 4:
+        text = stripped
+
+    # 等价清晰度与季数归一（保留集数/1080p/remux 等版本区分）
+    text = _WORK_2160P_RE.sub("4k", text)
+
+    def _season_sub(m: re.Match) -> str:
+        num = int(m.group(2)) if m.group(2) is not None else season_number(m.group(0))
+        return f"s{num:02d}" if num else m.group(0)
+
+    text = _WORK_SEASON_RE.sub(_season_sub, text)
+    return text
+
 
 def work_key(res: Resource) -> str | None:
-    """"同一作品"的保守判定：标题去掉标点空白、繁简统一后，前 48 个字完全相同。
+    """"同一作品"的规范化指纹：剥离 TG 模板前后缀、归一 2160p→4k / 第N季→sNN。
 
-    只用于调整顺序，不隐藏任何结果，所以宁可少合并：「更新至04集」「更新至05集」、
-    4K 与 1080P 只要落在前 48 个字里就算不同作品。标题太短（<4 个字）不参与。
+    仍保持保守，不合并版本/集数差异（「更新至04集」「更新至05集」、4K 与 1080P
+    保持独立）；标题太短（<4 个有效字符）不参与分组。
     """
-    norm = _WORK_NOISE.sub("", matching_text(res.title or "").casefold())
+    norm = _WORK_NOISE.sub("", _normalize_work_title(res.title or "").casefold())
     return norm[:WORK_KEY_CHARS] if len(norm) >= 4 else None
 
 
@@ -268,19 +465,48 @@ def sort_resources(resources: list[Resource], *, alive_first: bool = True,
         return (dead, relevance_tier, tier, -res.score, not_usable, pan_rank)
 
     ordered = sorted(resources, key=sort_key)
+
+    # 填充同作品聚类元信息（work_group / group_size），不隐藏任何链接
+    group_counts: dict[str, int] = {}
+    keys: list[str | None] = []
+    for res in ordered:
+        key = work_key(res)
+        keys.append(key)
+        if key is not None:
+            group_counts[key] = group_counts.get(key, 0) + 1
+    for res, key in zip(ordered, keys):
+        res.work_group = key
+        res.group_size = group_counts[key] if key is not None else 1
+
     if not diversify:
         return ordered
-    # 同一作品先出一条：在同一层（失效与否 × 匹配档 × 确定性档）里，每个作品最好的
-    # 那条排前面，同作品的其余链接排到这一层所有"第一条"之后，不跨层、不隐藏。
-    # 实测「三体」前 30 名里有 13 条是同一条合集帖拆出来的链接（标题完全相同）。
-    seen: dict[str, int] = {}
-    ranked = []
-    for i, res in enumerate(ordered):
-        key = work_key(res)
-        dup = 0
+
+    # 同一分层（失效与否 × 匹配档 × 确定性档）内轮询多样化：
+    #   1. 同作品簇内优先提升不同网盘类型的镜像（如百度/阿里排在第 2 条同款夸克前），
+    #      同时保持该作品得分最高的那条稳居第 0 轮；
+    #   2. 用精确轮次 dup（0, 1, 2...）替代 min(dup, 1)，避免单个作品把第 2 轮全部占满；
+    #   3. 绝不跨层、绝不隐藏结果。
+    buckets = [sort_key(res)[:3] for res in ordered]
+    clusters: dict[tuple[tuple, str], list[tuple[int, Resource]]] = {}
+    for i, (res, key, bucket) in enumerate(zip(ordered, keys, buckets)):
         if key is not None:
-            dup = seen.get(key, 0)
-            seen[key] = dup + 1
-        ranked.append((sort_key(res)[:3], min(dup, 1), i, res))
+            clusters.setdefault((bucket, key), []).append((i, res))
+
+    dup_of: dict[int, int] = {}
+    for cluster in clusters.values():
+        pan_seen: dict[PanType, int] = {}
+        reordered: list[tuple[int, int]] = []
+        for idx, res in cluster:
+            pdup = pan_seen.get(res.pan_type, 0)
+            pan_seen[res.pan_type] = pdup + 1
+            reordered.append((pdup, idx))
+        reordered.sort()
+        for occ, (_pdup, idx) in enumerate(reordered):
+            dup_of[idx] = occ
+
+    ranked = [
+        (buckets[i], dup_of.get(i, 0), i, res)
+        for i, res in enumerate(ordered)
+    ]
     ranked.sort(key=lambda t: t[:3])
     return [t[3] for t in ranked]

@@ -12,18 +12,22 @@ PanSou 聚合了数十个网盘搜索插件 + 上千个 TG 频道，是覆盖面
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 import httpx
 
 from ..core.config import cfg_float, cfg_int
-from ..parsing.extract import _parse_time
+from ..parsing.extract import parse_time
 from ..core.models import PanType, RawHit
-from ..parsing.normalize import detect_pan_type, pwd_from_url
+from ..parsing.normalize import detect_pan_type, find_pwd, looks_like_share, parse_baidu, pwd_from_url
 from ..parsing.query import normalize_text, subject_terms, term_present
 from .base import Adapter, register
 
 DEFAULT_INSTANCES = ["https://so.252035.xyz"]
+_NO_PWD_TYPES = frozenset({PanType.MAGNET, PanType.DIRECT})
+_BOGUS_PWD = frozenset({"none", "null", "true", "false"})
+_RAW_PWD_RE = re.compile(r"^[A-Za-z0-9]{4,8}$")
 
 # 实例健康度（进程内）：失败的实例在 TTL 内被排到最后，避免每次搜索都为
 # 一个挂掉的实例白等一次超时 —— 公共实例实测经常 000/超时，而自建实例 0.16s。
@@ -167,6 +171,12 @@ class PansouAdapter(Adapter):
                     pan_type = detect_pan_type(url)
                     if pan_type is PanType.OTHER:
                         continue
+                    if not looks_like_share(pan_type, url):
+                        continue
+                    if pan_type is PanType.BAIDU:
+                        surl, _ = parse_baidu(url)
+                        if not surl:
+                            continue
                     raw_source = str(item.get("source") or _ptype)
                     kind = "tg" if raw_source.startswith("tg:") else "pansou"
                     hits.append(
@@ -174,9 +184,9 @@ class PansouAdapter(Adapter):
                             source=raw_source,
                             kind=kind,
                             url=url,
-                            pwd=item.get("password") or pwd_from_url(url),
+                            pwd=_clean_pwd(item.get("password"), url, pan_type),
                             title=_clean_note(item.get("note"), kw),
-                            shared_at=_parse_time(item.get("datetime")),
+                            shared_at=parse_time(item.get("datetime")),
                             origin=None,
                         )
                     )
@@ -185,6 +195,21 @@ class PansouAdapter(Adapter):
                     # 不能让它把整个数据源的结果带走
                     continue
         return hits
+
+
+def _clean_pwd(raw: object, url: str, pan_type: PanType) -> str | None:
+    """清洗插件返回的原始 password 字段（去空白/标签/占位串），无有效码时回退 URL 提取码。"""
+    if pan_type in _NO_PWD_TYPES:
+        return None
+    if raw is not None:
+        s = str(raw).strip()
+        if s:
+            extracted = find_pwd(s)
+            if extracted:
+                return extracted
+            if _RAW_PWD_RE.fullmatch(s) and s.lower() not in _BOGUS_PWD:
+                return s
+    return pwd_from_url(url)
 
 
 def _clean_note(note: object, query: str = "") -> str | None:
@@ -199,3 +224,6 @@ def _clean_note(note: object, query: str = "") -> str | None:
         if any(term_present(normalize_text(remainder), t) for t in subject_terms(query)):
             text = remainder
     return text[:300] or None
+
+
+__all__ = ["DEFAULT_INSTANCES", "HEALTH_TTL_SECONDS", "PansouAdapter"]

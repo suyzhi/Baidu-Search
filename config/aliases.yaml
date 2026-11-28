@@ -8,37 +8,58 @@
 # **实际命中的那个词**做相关性打分，所以不会被判成"不相关"。
 #
 # 原则：**只收录有把握的别名**。错的别名会把不相关结果拉进来，比没有更糟。
-# 格式：  "用户可能输入的词": ["实际去检索的词", ...]
+# 格式（向后兼容）：
+#   无歧义别名： "用户可能输入的词": ["实际去检索的词", ...]
+#   多义常用词： "常用词": {targets: [...], context: [...], exact_only: false}
+#     - context:    需同时命中至少一个语境词才触发（防「水果篮子」「逻辑学 教材」误触发）
+#     - exact_only: 仅当查询不含其它主题词（可带 4K 等修饰词）时允许裸触发
 
 aliases:
   # ---- 合成器 ----
   "大气合成器": ["Omnisphere"]
   "omnisphere": ["Omnisphere"]
-  "血清": ["Serum"]
   "血清合成器": ["Serum"]
   "xfer serum": ["Serum"]
+  "血清":
+    targets: ["Serum"]
+    exact_only: true
+    context: ["合成器", "音源", "音色", "预设", "preset", "插件", "vst", "daw", "编曲", "混音", "电音", "xfer"]
   "康泰克": ["Kontakt"]
-  "巨兽": ["Massive"]
   "巨兽x": ["Massive X"]
+  "巨兽":
+    targets: ["Massive"]
+    context: ["合成器", "音源", "音色", "预设", "preset", "插件", "vst", "daw", "编曲", "混音", "电音", "ni", "native"]
   "肥波": ["FabFilter"]
   "蜂鸟合成器": ["Vital"]
   "相位工厂": ["Phase Plant"]
 
   # ---- 宿主 / DAW ----
-  "水果": ["FL Studio"]
   "水果studio": ["FL Studio"]
+  "水果":
+    targets: ["FL Studio"]
+    context: ["宿主", "daw", "编曲", "混音", "电音", "插件", "合成器", "音源", "音色", "工程", "studio", "fl", "vst", "制作"]
   "酷贝斯": ["Cubase"]
   "裤贝斯": ["Cubase"]
-  "逻辑": ["Logic Pro"]
+  "逻辑":
+    targets: ["Logic Pro"]
+    context: ["宿主", "daw", "编曲", "混音", "录音", "插件", "音源", "音色", "工程", "苹果", "mac", "logic", "vst"]
   "录音室one": ["Studio One"]
 
   # ---- 音源 / 采样 ----
   "斯坦伯格": ["Steinberg"]
-  "维也纳": ["Vienna Symphonic Library"]
-  "喷火": ["Spitfire Audio"]
+  "维也纳":
+    targets: ["Vienna Symphonic Library"]
+    context: ["音源", "采样", "音色", "音色库", "管弦", "弦乐", "交响", "编曲", "插件", "vst", "daw", "kontakt", "vsl"]
+  "喷火":
+    targets: ["Spitfire Audio"]
+    context: ["音源", "采样", "音色", "音色库", "管弦", "弦乐", "钢琴", "编曲", "插件", "vst", "daw", "kontakt", "spitfire"]
   "音色库": ["Kontakt Library"]
 
   # ---- 效果器 ----
-  "臭氧": ["iZotope Ozone"]
+  "臭氧":
+    targets: ["iZotope Ozone"]
+    context: ["母带", "效果器", "混音", "插件", "宿主", "编曲", "音频", "vst", "daw", "izotope", "ozone"]
   "瓦尔哈拉": ["Valhalla"]
-  "波浪": ["Waves"]
+  "波浪":
+    targets: ["Waves"]
+    context: ["效果器", "混音", "母带", "插件", "音频", "人声", "宿主", "编曲", "vst", "daw", "waves"]

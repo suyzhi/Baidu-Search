@@ -317,3 +317,117 @@ def test_resource_open_url_and_copy_text():
     res = _make("1AAA", Status.ALIVE, pwd="abcd")
     assert res.open_url() == "https://pan.baidu.com/s/1AAA?pwd=abcd"
     assert res.copy_text() == "https://pan.baidu.com/s/1AAA 提取码: abcd"
+
+
+def test_four_digit_year_and_season_canonical_matching():
+    from pansearch.search.score import _relevance
+
+    # 4 位年份/版本号无需紧贴前词：Office 2021 命中 Microsoft Office LTSC 2021
+    office_ltsc = _make("1AAA", Status.ALIVE, title="Microsoft Office LTSC 2021 激活版")
+    office_old = _make("1AAB", Status.ALIVE, title="Microsoft Office LTSC 2019 激活版")
+    assert _relevance(office_ltsc, "Office 2021 激活") >= 0.95
+    assert _relevance(office_old, "Office 2021 激活") < 0.85
+
+    # 季数等价：第二季 ≡ 第2季 ≡ S02 ≡ S2 ≡ S02E01
+    for title in ("庆余年 S02 4K", "庆余年 第2季 全集", "庆余年 S2 蓝光", "庆余年 S02E01 4K"):
+        assert _relevance(_make("1AAC", Status.ALIVE, title=title), "庆余年 第二季") >= 0.95
+    assert _relevance(_make("1AAD", Status.ALIVE, title="庆余年 第一季 4K"), "庆余年 第二季") < 0.85
+
+
+def test_missing_sequel_or_season_is_capped_below_tier_zero():
+    from pansearch.search.score import _relevance
+
+    part2 = _make("1AAA", Status.ALIVE, title="流浪地球 2 4K HDR")
+    part1 = _make("1BBB", Status.ALIVE, title="流浪地球 4K HDR")
+    assert _relevance(part2, "流浪地球 2 4K HDR") == 1.0
+    assert _relevance(part1, "流浪地球 2 4K HDR") < 0.85
+
+    s2 = _make("1CCC", Status.ALIVE, title="庆余年 S02 4K HDR")
+    s1 = _make("1DDD", Status.ALIVE, title="庆余年 4K HDR")
+    assert _relevance(s2, "庆余年 第二季 4K HDR") >= 0.95
+    assert _relevance(s1, "庆余年 第二季 4K HDR") < 0.85
+
+
+def test_cjk_compound_continuation_guard():
+    from pansearch.search.score import _relevance, confidently_irrelevant
+
+    # 粘连复合词假命中应被压低并判无关
+    crane = _make("1AAA", Status.ALIVE, title="沙丘鹤 自然纪录片")
+    globe = _make("1BBB", Status.ALIVE, title="流浪地球仪 安装教程")
+    assert _relevance(crane, "沙丘 4K HDR") < 0.45
+    assert confidently_irrelevant(crane, "沙丘 4K HDR") is True
+    assert _relevance(globe, "流浪地球 2") < 0.45
+    assert confidently_irrelevant(globe, "流浪地球 2") is True
+
+    # 合法续接（数字/安全后缀）不得误伤
+    for title, kw in [
+        ("沙丘2 4K HDR", "沙丘 4K HDR"),
+        ("沙丘预言 全集", "沙丘"),
+        ("三体全集 4K", "三体"),
+        ("三体电视剧 全30集", "三体"),
+        ("龙珠完全版漫画", "龙珠"),
+    ]:
+        res = _make("1CCC", Status.ALIVE, title=title)
+        assert confidently_irrelevant(res, kw) is False
+        assert _relevance(res, kw) >= 0.85
+
+
+def test_canonical_work_key_strips_tg_noise_and_normalizes_quality_season():
+    from pansearch.search.score import work_key
+
+    variants = [
+        "沙丘2 (2024) 4K HDR 杜比视界",
+        "【电影】沙丘2 (2024) 4K HDR 杜比视界",
+        "名称：沙丘2 (2024) 4K HDR 杜比视界",
+        "#电影 #科幻 沙丘2 (2024) 4K HDR 杜比视界",
+        "🔥强烈推荐🔥 沙丘2 (2024) 2160p HDR 杜比视界 夸克网盘分享 @movie_chan",
+        "1. 沙丘2 (2024) 4K HDR 杜比视界",
+    ]
+    keys = {work_key(_make(f"1AA{i}", Status.ALIVE, title=t)) for i, t in enumerate(variants)}
+    assert len(keys) == 1 and None not in keys
+
+    # 季数与 2160p 归一，但保留集数与 4K/1080p 区分
+    assert work_key(_make("1B1", Status.ALIVE, title="庆余年 第二季 2160p")) == work_key(
+        _make("1B2", Status.ALIVE, title="庆余年 S02 4K")
+    )
+    assert work_key(_make("1B3", Status.ALIVE, title="庆余年 第二季 4K")) != work_key(
+        _make("1B4", Status.ALIVE, title="庆余年 第二季 1080p")
+    )
+    assert work_key(_make("1B5", Status.ALIVE, title="【4K】沙丘2 (2024)")) != work_key(
+        _make("1B6", Status.ALIVE, title="【1080p】沙丘2 (2024)")
+    )
+
+
+def test_sort_resources_round_robin_pan_diversity_and_cluster_metadata():
+    def mk(url: str, title: str, score: float):
+        res = build_resources([hit(url, title=title)])[0]
+        res.verify = VerifyResult(status=Status.ALIVE)
+        res.relevance = 1.0
+        res.score = score
+        return res
+
+    a_q1 = mk("https://pan.quark.cn/s/aq1", "沙丘2 (2024) 4K HDR", 1.00)
+    a_q2 = mk("https://pan.quark.cn/s/aq2", "【电影】沙丘2 (2024) 4K HDR", 0.99)
+    a_bd = mk("https://pan.baidu.com/s/1ABD", "名称：沙丘2 (2024) 4K HDR", 0.98)
+    a_al = mk("https://www.alipan.com/s/aali", "#电影 沙丘2 (2024) 4K HDR", 0.97)
+    b_q1 = mk("https://pan.quark.cn/s/bq1", "沙丘2 (2024) 1080P", 0.95)
+    b_bd = mk("https://pan.baidu.com/s/1BBD", "沙丘2 (2024) 1080P", 0.94)
+    short = mk("https://pan.quark.cn/s/sh1", "夸克", 0.50)
+
+    out = sort_resources([a_q1, a_q2, a_bd, a_al, b_q1, b_bd, short])
+
+    # 轮询与同簇跨网盘多样性：
+    # 第 0 轮：A(quark1), B(quark1), short(无 work_group 视为独立项)
+    # 第 1 轮：A(baidu 优先于 A 第 2 条 quark!), B(baidu)
+    # 第 2 轮：A(aliyun)
+    # 第 3 轮：A(quark2)
+    assert out == [a_q1, b_q1, short, a_bd, b_bd, a_al, a_q2]
+    assert a_q1.work_group == a_q2.work_group == a_bd.work_group == a_al.work_group
+    assert a_q1.group_size == 4 and a_bd.group_size == 4
+    assert b_q1.group_size == 2 and b_bd.group_size == 2
+    assert short.work_group is None and short.group_size == 1
+
+    # diversify=False 仍填充聚类元数据且保持原始分数顺序
+    plain = sort_resources([a_q1, a_q2, a_bd, b_q1], diversify=False)
+    assert plain == [a_q1, a_q2, a_bd, b_q1]
+    assert a_q1.group_size == 3 and b_q1.group_size == 1

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
+from datetime import timezone
 
 import httpx
 
@@ -16,7 +18,13 @@ from ..core.config import cfg_float, cfg_int, sources_config, verify_cfg
 from ..core.http import DEFAULT_UA
 from ..core.models import PanType, RawHit, Resource
 from ..parsing.dedupe import build_resources
-from ..parsing.query import split_query
+from ..parsing.query import (
+    ParsedQuery,
+    matching_text,
+    parse_query,
+    split_query,
+    term_present,
+)
 from ..verify.cache import VerifyCache, dead_subset
 from ..verify.pool import VerifierPool, prune
 from .filters import (
@@ -68,6 +76,8 @@ class SearchOutcome:
     verify_budget_skipped: int = 0
     verify_timeout_skipped: int = 0
     irrelevant_pruned: int = 0
+    # 内联查询操作符（-exclude / "exact" / fmt: / after:）剔掉的结果数
+    excluded_pruned: int = 0
     # --sfw 时被剔掉的成人站结果数（用于在摘要里如实说明"过滤了多少"）
     nsfw_pruned: int = 0
     used_sources: list[str] = field(default_factory=list)
@@ -129,9 +139,18 @@ def _query_cache_key(
     relax,
     verify_budget,
     sfw: bool = False,
+    parsed: ParsedQuery | None = None,
 ) -> str:
+    pq = parsed if parsed is not None else parse_query(kw)
     return "|".join([
         kw,
+        pq.positive,
+        ",".join(pq.excludes),
+        ",".join(pq.exact_phrases),
+        ",".join(sorted(p.value for p in pq.include_pans)),
+        ",".join(sorted(p.value for p in pq.exclude_pans)),
+        ",".join(sorted(pq.required_formats)),
+        pq.after_date.isoformat() if pq.after_date else "",
         ",".join(sorted(t.value for t in (types or []))),
         ",".join(sorted(source_names or [])),
         str(bool(do_verify)),
@@ -141,6 +160,78 @@ def _query_cache_key(
         str(verify_budget),
         str(bool(sfw)),
     ])
+
+
+def _merge_pan_filters(
+    types: list[PanType] | None, parsed: ParsedQuery
+) -> tuple[set[PanType] | None, set[PanType]]:
+    """合并外部 --type 参数与内联 pan:/-pan: 操作符。"""
+    allowed: set[PanType] | None = set(types) if types else None
+    if parsed.include_pans:
+        inc = set(parsed.include_pans)
+        allowed = inc if allowed is None else (allowed & inc)
+    excluded = set(parsed.exclude_pans)
+    return allowed, excluded
+
+
+def _has_query_constraints(parsed: ParsedQuery) -> bool:
+    return bool(
+        parsed.excludes
+        or parsed.exact_phrases
+        or parsed.required_formats
+        or parsed.after_date is not None
+    )
+
+
+def _phrase_present(text: str, phrase: str) -> bool:
+    norm_text = matching_text(text)
+    if not norm_text or not phrase:
+        return False
+    words = phrase.split()
+    if len(words) <= 1:
+        return term_present(norm_text, phrase)
+    body = r"[\s,，、/|·:：;；._-]+".join(re.escape(w) for w in words)
+    prefix = r"(?<![a-z0-9])" if (words[0][0].isascii() and words[0][0].isalnum()) else ""
+    suffix = r"(?![a-z0-9+#])" if (words[-1][-1].isascii() and words[-1][-1].isalnum()) else ""
+    return bool(re.search(prefix + body + suffix, norm_text))
+
+
+def _matches_query_constraints(res: Resource, parsed: ParsedQuery) -> bool:
+    """强约束过滤：-exclude / "exact phrase" / fmt: / after:。"""
+    titles = [t for t in dict.fromkeys([res.title, *res.titles]) if t]
+
+    if parsed.excludes:
+        for ex in parsed.excludes:
+            if any(_phrase_present(t, ex) for t in titles):
+                return False
+
+    if parsed.exact_phrases:
+        if not titles:
+            return False
+        for phrase in parsed.exact_phrases:
+            if not any(_phrase_present(t, phrase) for t in titles):
+                return False
+
+    if parsed.required_formats:
+        url_low = (res.url or "").lower()
+        for fmt in parsed.required_formats:
+            in_title = any(term_present(t, fmt) for t in titles)
+            in_url = bool(
+                re.search(r"(?<![a-z0-9])" + re.escape(fmt) + r"(?![a-z0-9])", url_low)
+            )
+            if not (in_title or in_url):
+                return False
+
+    if parsed.after_date is not None:
+        if res.shared_at is None:
+            return False
+        when = res.shared_at
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if when < parsed.after_date:
+            return False
+
+    return True
 
 
 def _merge_report(acc: dict[str, dict], rep: dict[str, dict]) -> None:
@@ -289,7 +380,10 @@ def _prepare(
     dead_db=None,
     *,
     src_cfg: dict | None = None,
+    parsed: ParsedQuery | None = None,
 ) -> None:
+    pq = parsed if parsed is not None else parse_query(outcome.keyword)
+    score_kw = pq.positive or outcome.keyword
     outcome.raw_hits = len(hits)
     resources = build_resources(hits)
     outcome.dedup_count = len(resources)
@@ -298,14 +392,22 @@ def _prepare(
         kept = [r for r in resources if not is_nsfw(r, cfg=src_cfg)]
         outcome.nsfw_pruned = len(resources) - len(kept)
         resources = kept
-    if types:
-        allowed = set(types)
-        resources = [r for r in resources if r.pan_type in allowed]
+    allowed_pans, excluded_pans = _merge_pan_filters(types, pq)
+    if allowed_pans is not None:
+        resources = [r for r in resources if r.pan_type in allowed_pans]
+    if excluded_pans:
+        resources = [r for r in resources if r.pan_type not in excluded_pans]
+    if _has_query_constraints(pq):
+        kept = [r for r in resources if _matches_query_constraints(r, pq)]
+        outcome.excluded_pruned = len(resources) - len(kept)
+        resources = kept
+    else:
+        outcome.excluded_pruned = 0
     for res in resources:
         res.queries = list(dict.fromkeys([*res.queries, *equivalents]))
-    score_all(resources, outcome.keyword)
+    score_all(resources, score_kw)
     if alive_only:
-        kept = [r for r in resources if not confidently_irrelevant(r, outcome.keyword)]
+        kept = [r for r in resources if not confidently_irrelevant(r, score_kw)]
         outcome.irrelevant_pruned = len(resources) - len(kept)
         resources = kept
     outcome.resources = resources
@@ -320,26 +422,46 @@ def _early_candidates(
     dead_db=None,
     *,
     src_cfg: dict | None = None,
+    parsed: ParsedQuery | None = None,
 ) -> list[Resource]:
     """一批新到的命中里值得立即验活的资源，按相关性从高到低。"""
+    pq = parsed if parsed is not None else parse_query(kw)
+    score_kw = pq.positive or kw
     resources, _ = _drop_dead(build_resources(hits), dead_db)
     if sfw:
         resources = [r for r in resources if not is_nsfw(r, cfg=src_cfg)]
-    if types:
-        allowed = set(types)
-        resources = [r for r in resources if r.pan_type in allowed]
+    allowed_pans, excluded_pans = _merge_pan_filters(types, pq)
+    if allowed_pans is not None:
+        resources = [r for r in resources if r.pan_type in allowed_pans]
+    if excluded_pans:
+        resources = [r for r in resources if r.pan_type not in excluded_pans]
+    if _has_query_constraints(pq):
+        resources = [r for r in resources if _matches_query_constraints(r, pq)]
     for res in resources:
         res.queries = list(dict.fromkeys([*res.queries, *equivalents]))
-    score_all(resources, kw)
+    score_all(resources, score_kw)
     picked = [r for r in resources if r.relevance >= EARLY_VERIFY_MIN_RELEVANCE]
     picked.sort(key=lambda r: (-r.relevance, -r.score))
     return picked
 
 
-def _finish(outcome: SearchOutcome, alive_only: bool, strict: bool) -> None:
-    resources = sort_resources(score_all(outcome.resources, outcome.keyword))
+def _finish(
+    outcome: SearchOutcome,
+    alive_only: bool,
+    strict: bool,
+    *,
+    parsed: ParsedQuery | None = None,
+) -> None:
+    pq = parsed if parsed is not None else parse_query(outcome.keyword)
+    score_kw = pq.positive or outcome.keyword
+    resources = outcome.resources
+    if _has_query_constraints(pq):
+        kept = [r for r in resources if _matches_query_constraints(r, pq)]
+        outcome.excluded_pruned += len(resources) - len(kept)
+        resources = kept
+    resources = sort_resources(score_all(resources, score_kw))
     if alive_only:
-        kept = [r for r in resources if not confidently_irrelevant(r, outcome.keyword)]
+        kept = [r for r in resources if not confidently_irrelevant(r, score_kw)]
         outcome.irrelevant_pruned += len(resources) - len(kept)
         resources, outcome.pruned = prune(kept, strict=strict)
     outcome.resources = resources
@@ -362,21 +484,17 @@ async def search(
 ) -> SearchOutcome:
     started = time.monotonic()
     kw = kw.strip()
+    parsed = parse_query(kw)
+    positive_kw = parsed.positive.strip()
     # 发给各源的是"干净检索词"：用户常把标题原样粘进来（“三体”、"三体"、《三体》全集、三体!），
-    # 标点留在检索词里会让每个源的子串/LIKE 匹配都 0 命中 —— 表现为"搜什么都搜不到"。
-    # 展示与打分仍用用户原词（打分内部同样会做规范化）。
-    query_kw = " ".join(split_query(kw)) or kw
+    # 或附带内联操作符（-排除 / pan: / fmt: / after:）；发到源端只传剥离后的正向词，
+    # 展示仍用用户原词，打分使用 parsed.positive。
+    query_kw = " ".join(split_query(positive_kw)) or positive_kw
     src_cfg = sources_config()
-    adapters = build_adapters(source_names)
-    outcome = SearchOutcome(keyword=kw, used_sources=[a.name for a in adapters])
-    outcome.queries_used = [query_kw]
-    outcome.strict = strict
 
-    if not kw:
-        return outcome
-
-    if not adapters:
-        outcome.errors["_"] = "没有启用的数据源，请检查 config/sources.yaml"
+    if not kw or not query_kw:
+        outcome = SearchOutcome(keyword=kw)
+        outcome.strict = strict
         return outcome
 
     # ---- 查询级缓存：命中即返回整份结果（含验活状态），保证重复搜索一致 ----
@@ -384,7 +502,8 @@ async def search(
     cache_key = None
     if cache_ttl > 0 and not limit:
         cache_key = _query_cache_key(
-            kw, types, source_names, do_verify, alive_only, strict, relax, verify_budget, sfw
+            kw, types, source_names, do_verify, alive_only, strict, relax, verify_budget, sfw,
+            parsed=parsed,
         )
         hit = _QUERY_CACHE.get(cache_key)
         if hit and time.monotonic() - hit[0] <= cache_ttl:
@@ -392,6 +511,15 @@ async def search(
             cached.from_cache = True
             cached.timings = {"total": time.monotonic() - started}
             return cached
+
+    adapters = build_adapters(source_names)
+    outcome = SearchOutcome(keyword=kw, used_sources=[a.name for a in adapters])
+    outcome.queries_used = [query_kw]
+    outcome.strict = strict
+
+    if not adapters:
+        outcome.errors["_"] = "没有启用的数据源，请检查 config/sources.yaml"
+        return outcome
 
     # budget: 0 是文档化的"不限制（全量验活）"，不能被 or 吃掉
     budget = max(
@@ -405,6 +533,10 @@ async def search(
     early_enabled = do_verify and share > 0 and (budget == 0 or early_limit > 0)
 
     async with AsyncExitStack() as stack:
+        for adapter in adapters:
+            aclose = getattr(adapter, "aclose", None)
+            if callable(aclose):
+                stack.push_async_callback(aclose)
         client = await stack.enter_async_context(
             httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0, connect=10.0),
@@ -427,8 +559,8 @@ async def search(
         #   别名（relaxed=False）不降权 —— 它是等价替换，命中结果按替换后的词打分
         plan: list[tuple[str, bool]] = [(query_kw, False)]
         if relax:
-            plan += [(q, True) for q in relaxed_queries(kw)]
-            plan += [(q, False) for q in alias_queries(kw)]
+            plan += [(q, True) for q in relaxed_queries(positive_kw)]
+            plan += [(q, False) for q in alias_queries(positive_kw)]
         plan = list(dict.fromkeys(plan))
         equivalents = [q for q, relaxed in plan if not relaxed]
         jobs = []
@@ -473,8 +605,8 @@ async def search(
                     if sfw:
                         batch, _ = filter_adult_hits(batch, cfg=src_cfg)
                     candidates = await asyncio.to_thread(
-                        _early_candidates, batch, kw, equivalents, types, sfw, dead_db,
-                        src_cfg=src_cfg,
+                        _early_candidates, batch, positive_kw, equivalents, types, sfw, dead_db,
+                        src_cfg=src_cfg, parsed=parsed,
                     )
                     prefetch(candidates, limit=early_limit)
                 if on_progress and got:
@@ -488,7 +620,7 @@ async def search(
                         preview = copy(outcome)
                         await asyncio.to_thread(
                             _prepare, preview, hits, equivalents, types, alive_only, sfw, dead_db,
-                            src_cfg=src_cfg,
+                            src_cfg=src_cfg, parsed=parsed,
                         )
                         if peek:
                             for res in preview.resources:
@@ -511,7 +643,7 @@ async def search(
         # 否则最后一帧预览和最终结果会不一样。
         await asyncio.to_thread(
             _prepare, outcome, hits, equivalents, types, alive_only, sfw, dead_db,
-            src_cfg=src_cfg,
+            src_cfg=src_cfg, parsed=parsed,
         )
         outcome.timings["prepare"] = time.monotonic() - prep_start
         resources = outcome.resources
@@ -529,7 +661,7 @@ async def search(
         )
 
     final_start = time.monotonic()
-    await asyncio.to_thread(_finish, outcome, alive_only, strict)
+    await asyncio.to_thread(_finish, outcome, alive_only, strict, parsed=parsed)
     resources = outcome.resources
     outcome.timings["rank"] = time.monotonic() - final_start
     outcome.timings["total"] = time.monotonic() - started

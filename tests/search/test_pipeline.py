@@ -315,3 +315,190 @@ async def test_outcome_exposes_stage_timings(monkeypatch):
 async def test_slowest_stage_empty_without_timings():
     out = pipeline.SearchOutcome(keyword="x")
     assert out.slowest_stage == ""
+
+
+# ---------------------------------------------------------------- 别名词边界与语境门控
+@pytest.mark.parametrize(
+    "query",
+    [
+        "水果篮子",
+        "水果 篮子",
+        "水果",
+        "逻辑学 教材",
+        "逻辑 教材",
+        "波浪理论",
+        "波浪 理论",
+        "臭氧层 纪录片",
+        "臭氧 层",
+        "维也纳新年音乐会",
+        "维也纳 音乐会",
+        "喷火龙",
+        "喷火 战斗机",
+        "远古巨兽",
+        "巨兽 电影",
+        "血清学 教材",
+        "血清 蛋白",
+    ],
+)
+def test_alias_queries_blocks_substring_and_non_audio_false_triggers(query):
+    from pansearch.search.filters import alias_queries
+
+    assert alias_queries(query) == []
+
+
+def test_alias_queries_longest_match_and_context_positive():
+    from pansearch.search.filters import alias_queries
+
+    assert alias_queries("血清合成器") == ["serum"]
+    assert alias_queries("水果 编曲") == ["fl studio 编曲"]
+    assert alias_queries("水果studio") == ["fl studio"]
+    assert alias_queries("逻辑 宿主") == ["logic pro 宿主"]
+    assert alias_queries("波浪 插件") == ["waves 插件"]
+    assert alias_queries("臭氧 母带") == ["izotope ozone 母带"]
+    assert alias_queries("维也纳 音源") == ["vienna symphonic library 音源"]
+    assert alias_queries("喷火 采样") == ["spitfire audio 采样"]
+    assert alias_queries("巨兽 合成器") == ["massive 合成器"]
+    assert alias_queries("血清 预设") == ["serum 预设"]
+
+    # exact_only 无 context 规则：仅裸查询（可带修饰词）触发，带其它主题词不触发
+    custom = {"香蕉": {"targets": ["BananaDAW"], "exact_only": True}}
+    assert alias_queries("香蕉", aliases=custom) == ["bananadaw"]
+    assert alias_queries("香蕉 4K", aliases=custom) == ["bananadaw 4k"]
+    assert alias_queries("香蕉 牛奶", aliases=custom) == []
+
+
+# ---------------------------------------------------------------- 内联查询操作符与 aclose
+async def test_pipeline_inline_operators_exclude_phrase_pan_fmt_after(monkeypatch):
+    from datetime import datetime, timezone
+
+    from pansearch.core.models import PanType, RawHit
+
+    hits = [
+        RawHit(
+            source="s", kind="tg", url="https://pan.baidu.com/s/1KEEP",
+            title="Machine Learning 实战 4K 教程",
+            shared_at=datetime(2025, 8, 1, tzinfo=timezone.utc),
+        ),
+        RawHit(
+            source="s", kind="tg", url="https://pan.baidu.com/s/1EXCL",
+            title="Machine Learning 零基础 4K 教程",
+            shared_at=datetime(2025, 8, 1, tzinfo=timezone.utc),
+        ),
+        RawHit(
+            source="s", kind="tg", url="https://pan.baidu.com/s/1ORDER",
+            title="Learning Deep Machine 4K 教程",
+            shared_at=datetime(2025, 8, 1, tzinfo=timezone.utc),
+        ),
+        RawHit(
+            source="s", kind="tg", url="https://pan.baidu.com/s/1NOFMT",
+            title="Machine Learning 实战 1080p",
+            shared_at=datetime(2025, 8, 1, tzinfo=timezone.utc),
+        ),
+        RawHit(
+            source="s", kind="tg", url="https://pan.baidu.com/s/1OLD",
+            title="Machine Learning 实战 4K",
+            shared_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        ),
+        RawHit(
+            source="s", kind="tg", url="https://pan.quark.cn/s/quark01",
+            title="Machine Learning 实战 4K",
+            shared_at=datetime(2025, 9, 1, tzinfo=timezone.utc),
+        ),
+        RawHit(
+            source="s", kind="bt", url="magnet:?xt=urn:btih:0F0F45F06F13C55DF3384E4253FA6F69E99B73DF",
+            title="Machine Learning 实战 4K",
+            shared_at=datetime(2025, 9, 1, tzinfo=timezone.utc),
+        ),
+    ]
+    adapter = StubAdapter({}, hits)
+    monkeypatch.setattr(pipeline, "build_adapters", lambda names=None: [adapter])
+
+    raw_q = '"Machine Learning" -零基础 pan:baidu,quark -pan:magnet fmt:4k after:2025-06'
+    out = await search(raw_q, do_verify=False, alive_only=False, relax=False)
+
+    assert adapter.calls == ["Machine Learning"], "发到源端的只能是干净正向词"
+    assert out.keyword == raw_q
+    assert {r.url for r in out.resources} == {
+        "https://pan.baidu.com/s/1KEEP",
+        "https://pan.quark.cn/s/quark01",
+    }
+    assert out.excluded_pruned == 4  # 1EXCL / 1ORDER / 1NOFMT / 1OLD
+
+    # 与显式 types= 取交集
+    out_baidu = await search(raw_q, types=[PanType.BAIDU], do_verify=False, alive_only=False, relax=False)
+    assert [r.url for r in out_baidu.resources] == ["https://pan.baidu.com/s/1KEEP"]
+
+
+async def test_pipeline_finish_reapplies_excludes_after_verify_title_hint(monkeypatch):
+    from pansearch.core.models import RawHit
+
+    class HintPool(StubPool):
+        async def verify_all(self, resources, *, budget=0):
+            for res in resources:
+                res.title = "沙丘鹤 纪录片"
+                res.titles.append("沙丘鹤 纪录片")
+                res.verify = VerifyResult(status=Status.ALIVE, title_hint="沙丘鹤 纪录片")
+
+    adapter = StubAdapter({}, [
+        RawHit(source="s", kind="tg", url="https://pan.quark.cn/s/notitle01", title=None),
+    ])
+    monkeypatch.setattr(pipeline, "build_adapters", lambda names=None: [adapter])
+    monkeypatch.setattr(pipeline, "VerifierPool", HintPool)
+
+    out = await search("沙丘 -沙丘鹤", do_verify=True, alive_only=False, relax=False)
+    assert out.resources == []
+    assert out.excluded_pruned == 1
+
+
+async def test_pipeline_cache_key_distinguishes_inline_operators(monkeypatch):
+    adapter = StubAdapter({}, _quark_hits(2))
+    monkeypatch.setattr(pipeline, "build_adapters", lambda names=None: [adapter])
+    monkeypatch.setattr(pipeline, "sources_config", lambda: {"search_cache_ttl_seconds": 300})
+
+    await search("沙丘", do_verify=False, alive_only=False, relax=False)
+    await search("沙丘 -手游", do_verify=False, alive_only=False, relax=False)
+    await search("沙丘 pan:baidu", do_verify=False, alive_only=False, relax=False)
+    await search("沙丘 after:2025", do_verify=False, alive_only=False, relax=False)
+    assert len(adapter.calls) == 4
+
+
+async def test_pipeline_calls_adapter_aclose_on_completion_and_cancel(monkeypatch):
+    closed = asyncio.Event()
+    started = asyncio.Event()
+
+    class ClosableAdapter(Adapter):
+        name = "closable"
+        kind = "pansou"
+
+        def __init__(self, hang: bool = False):
+            super().__init__({})
+            self.hang = hang
+            self.closed = False
+
+        async def search(self, kw, client):
+            started.set()
+            if self.hang:
+                await asyncio.Event().wait()
+            return _quark_hits(1)
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed.set()
+
+    # 1. 正常结束调用 aclose
+    a1 = ClosableAdapter(hang=False)
+    monkeypatch.setattr(pipeline, "build_adapters", lambda names=None: [a1])
+    await search("沙丘", do_verify=False, alive_only=False, relax=False)
+    assert a1.closed is True
+
+    # 2. 取消任务同样调用 aclose（换不同关键词避免命中查询级缓存）
+    closed.clear()
+    started.clear()
+    a2 = ClosableAdapter(hang=True)
+    monkeypatch.setattr(pipeline, "build_adapters", lambda names=None: [a2])
+    task = asyncio.create_task(search("三体", do_verify=False, alive_only=False, relax=False))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert a2.closed is True and closed.is_set()

@@ -232,3 +232,18 @@ async def test_search_returns_empty_when_wbi_key_missing():
 def test_default_templates_include_resource_intents():
     assert "{kw}" in DEFAULT_TEMPLATES
     assert any("网盘" in t for t in DEFAULT_TEMPLATES)
+
+
+def test_relevance_gate_rejects_modifier_only_noise_and_normalizes_t2s():
+    assert BilibiliAdapter._relevant("剪映 4K 教程", "沙丘 4K") is False
+    assert BilibiliAdapter._relevant("IDM 破解版", "MATLAB 破解") is False
+    assert BilibiliAdapter._relevant("周傑倫 無損 專輯", "周杰伦 无损") is True
+
+
+async def test_comment_hits_do_not_put_author_username_in_size():
+    a = make_adapter(max_videos=3)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(router)) as client:
+        hits = await a.search("Omnisphere", client)
+    comment_hits = [h for h in hits if h.source == "bili-comment"]
+    assert comment_hits
+    assert all(h.size is None for h in comment_hits), "评论作者用户名绝不能写进 size 字段"

@@ -17,15 +17,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import urllib.parse
 from urllib.parse import urlparse
 
 import httpx
 
 from ..core.config import cfg_bool, cfg_float, cfg_int
-from ..parsing.extract import extract_from_text, html_to_text
+from ..parsing.extract import extract_from_text, html_to_text, page_title
 from ..core.models import RawHit
 from ..parsing.normalize import URL_RE
+from ..parsing.query import query_info, term_present
 from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
@@ -96,6 +98,7 @@ def _is_noise_host(host: str) -> bool:
 class WebSearchAdapter(Adapter):
     name = "websearch"
     kind = "websearch"
+    primary_only = True        # 8 引擎 × 2 模板并发量大，仅对主查询/等价别名运行
 
     @property
     def engines(self) -> dict[str, str]:
@@ -114,11 +117,11 @@ class WebSearchAdapter(Adapter):
         self.max_pages = max(0, cfg_int(self.cfg, "max_pages", 6))
         self.page_timeout = cfg_float(self.cfg, "page_timeout", 12)
         self.page_sem = asyncio.Semaphore(max(1, cfg_int(self.cfg, "page_concurrency", 4)))
-        # 被限流的引擎在本轮搜索内直接跳过，避免无谓等待
-        self._cooled: set[str] = set()
+        # 被限流/封禁的引擎按单调时间戳冷却，并发别名查询共享且无清空竞态
+        self._cooldown_seconds = max(0.0, cfg_float(self.cfg, "cooldown_seconds", 60.0))
+        self._cooldown_until: dict[str, float] = {}
 
     async def search(self, kw: str, client: httpx.AsyncClient) -> list[RawHit]:
-        self._cooled = set()
         jobs = [
             self._one(engine, url_tmpl, template, kw, client)
             for engine, url_tmpl in self.engines.items()
@@ -148,7 +151,7 @@ class WebSearchAdapter(Adapter):
 
         # 阶段 2：抓内容页
         if self.fetch_pages and candidate_pages:
-            deep = await self._fetch_pages(candidate_pages[: self.max_pages], client)
+            deep = await self._fetch_pages(candidate_pages[: self.max_pages], client, kw)
             for hit in deep:
                 if hit.url in seen_urls:
                     continue
@@ -165,11 +168,12 @@ class WebSearchAdapter(Adapter):
         kw: str,
         client: httpx.AsyncClient,
     ) -> tuple[list[RawHit], list[str]]:
-        if engine in self._cooled:
+        if self._cooldown_until.get(engine, 0.0) > time.monotonic():
             return [], []
 
         query = template.format(kw=kw)
         url = url_tmpl.format(q=urllib.parse.quote(query))
+        wants_json = "format=json" in url.lower()
 
         async with self.sem:
             await self.limiters[engine].acquire()
@@ -178,17 +182,32 @@ class WebSearchAdapter(Adapter):
                     url,
                     headers={
                         "User-Agent": UA,
-                        "Accept": "text/html,application/xhtml+xml",
+                        "Accept": (
+                            "application/json, text/html;q=0.8"
+                            if wants_json
+                            else "text/html,application/xhtml+xml,application/json;q=0.8"
+                        ),
                         "Accept-Language": "zh-CN,zh;q=0.9",
                     },
                 )
             except httpx.HTTPError:
                 return [], []
         if resp.status_code in (429, 403):
-            self._cooled.add(engine)   # 本轮不再打这个引擎
+            self._cooldown_until[engine] = time.monotonic() + self._cooldown_seconds
             return [], []
         if resp.status_code != 200:
             return [], []
+
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if wants_json or "application/json" in ctype:
+            try:
+                payload = resp.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+                hits, pages = self._parse_json_results(payload, engine, url)
+                publish_hits(hits)
+                return hits, pages
 
         hits = extract_from_text(html_to_text(resp.text), source=engine, kind="websearch", origin=url)
         hits += extract_from_text(resp.text, source=engine, kind="websearch", origin=url)
@@ -196,32 +215,83 @@ class WebSearchAdapter(Adapter):
         pages = self._candidate_pages(resp.text)
         return hits, pages
 
+    @staticmethod
+    def _accept_candidate_url(raw: str, per_host: dict[str, int]) -> str | None:
+        url = raw.rstrip("。，、；;!！?？'\"")
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host or parsed.scheme not in ("http", "https"):
+            return None
+        if _is_noise_host(host):
+            return None
+        if parsed.path.lower().endswith(_NOISE_EXT):
+            return None
+        if "pan.baidu.com" in host:
+            return None          # 直接命中已由 extract_from_text 处理
+        # 只抓有具体路径的页面：首页/栏目页几乎不会是资源帖
+        if parsed.path.strip("/") == "":
+            return None
+        if per_host.get(host, 0) >= 2:      # 同一站点最多 2 个页面，保证多样性
+            return None
+        per_host[host] = per_host.get(host, 0) + 1
+        return url
+
+    def _parse_json_results(
+        self, payload: dict, engine: str, origin: str
+    ) -> tuple[list[RawHit], list[str]]:
+        """解析 SearXNG JSON 结果，保留结构化 title/url/content。"""
+        hits: list[RawHit] = []
+        pages: list[str] = []
+        per_host: dict[str, int] = {}
+        seen_pages: set[str] = set()
+        for item in payload.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            r_title = str(item.get("title") or "").strip()[:300] or None
+            r_url = str(item.get("url") or "").strip()
+            r_content = str(item.get("content") or "").strip()
+            blob = "\n".join(part for part in (r_url, r_content) if part)
+            if blob:
+                hits.extend(
+                    extract_from_text(
+                        blob,
+                        source=engine,
+                        kind="websearch",
+                        origin=r_url or origin,
+                        title=r_title,
+                    )
+                )
+            if r_url:
+                cand = self._accept_candidate_url(r_url, per_host)
+                if cand and cand not in seen_pages:
+                    seen_pages.add(cand)
+                    pages.append(cand)
+        return hits, pages
+
     def _candidate_pages(self, html: str) -> list[str]:
         """从搜索结果页里挑出值得进一步抓取的内容页 URL。"""
         out: list[str] = []
         per_host: dict[str, int] = {}
         for raw in URL_RE.findall(html):
-            url = raw.rstrip("。，、；;!！?？'\"")
-            parsed = urlparse(url)
-            host = (parsed.hostname or "").lower()
-            if not host or parsed.scheme not in ("http", "https"):
-                continue
-            if _is_noise_host(host):
-                continue
-            if parsed.path.lower().endswith(_NOISE_EXT):
-                continue
-            if "pan.baidu.com" in host:
-                continue          # 直接命中已由 extract_from_text 处理
-            # 只抓有具体路径的页面：首页/栏目页几乎不会是资源帖
-            if parsed.path.strip("/") == "":
-                continue
-            if per_host.get(host, 0) >= 2:      # 同一站点最多 2 个页面，保证多样性
-                continue
-            per_host[host] = per_host.get(host, 0) + 1
-            out.append(url)
+            cand = self._accept_candidate_url(raw, per_host)
+            if cand:
+                out.append(cand)
         return out
 
-    async def _fetch_pages(self, pages: list[str], client: httpx.AsyncClient) -> list[RawHit]:
+    @staticmethod
+    def _relevant(text: str | None, kw: str) -> bool:
+        """内容页标题/正文至少要命中一个核心主题词，避免抓回不相关帖子的网盘链接。"""
+        if not text:
+            return False
+        info = query_info(kw)
+        terms = info.required or info.terms
+        if not terms:
+            return True
+        return any(term_present(text, t) for t in terms)
+
+    async def _fetch_pages(
+        self, pages: list[str], client: httpx.AsyncClient, kw: str = ""
+    ) -> list[RawHit]:
         async def one(page: str) -> list[RawHit]:
             async with self.page_sem:
                 try:
@@ -239,9 +309,13 @@ class WebSearchAdapter(Adapter):
             if resp.status_code != 200:
                 return []
             text = html_to_text(resp.text)
-            return publish_hits(extract_from_text(text, source="page", kind="forum", origin=page) + extract_from_text(
-                resp.text, source="page", kind="forum", origin=page
-            ))
+            title = page_title(resp.text)
+            if kw and not self._relevant(title or text, kw):
+                return []
+            return publish_hits(
+                extract_from_text(text, source="page", kind="forum", origin=page, title=title)
+                + extract_from_text(resp.text, source="page", kind="forum", origin=page, title=title)
+            )
 
         results = await asyncio.gather(*(one(p) for p in pages), return_exceptions=True)
         out: list[RawHit] = []
@@ -250,3 +324,6 @@ class WebSearchAdapter(Adapter):
                 continue
             out.extend(result)
         return out
+
+
+__all__ = ["DEFAULT_ENGINES", "DEFAULT_TEMPLATES", "UA", "WebSearchAdapter"]

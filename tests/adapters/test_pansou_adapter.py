@@ -207,3 +207,53 @@ def test_loads_lenient_normal_and_garbage():
     assert _loads_lenient(b'{"a": 1}') == {"a": 1}
     assert _loads_lenient(b"not json at all") is None
     assert _loads_lenient(b"") is None
+
+
+async def test_pansou_validates_share_links_and_sanitizes_passwords():
+    payload = {
+        "code": 0,
+        "data": {
+            "merged_by_type": {
+                "baidu": [
+                    {"url": "https://pan.baidu.com/", "source": "plugin:home"},
+                    {"url": "https://pan.baidu.com/share/link?shareid=123", "source": "plugin:nosurl"},
+                    {"url": "https://pan.baidu.com/s/1AAA", "password": "  提取码：ab12  ",
+                     "note": "三体 4K", "source": "plugin:ok1"},
+                    {"url": "https://pan.baidu.com/s/1BBB?pwd=xy99", "password": " 无 ",
+                     "note": "三体 1080p", "source": "plugin:ok2"},
+                    {"url": "https://pan.baidu.com/s/1CCC", "password": "null",
+                     "note": "三体 蓝光", "source": "plugin:ok3"},
+                ],
+                "aliyun": [
+                    {"url": "https://auth.aliyundrive.com/login", "source": "plugin:login"},
+                    {"url": "https://www.alipan.com/s/ValidShare1", "password": " 8888 ",
+                     "note": "三体", "source": "plugin:ali"},
+                ],
+                "magnet": [
+                    {"url": "magnet:?xt=urn:btih:0F0F45F06F13C55DF3384E4253FA6F69E99B73DF",
+                     "password": "2024", "note": "三体", "source": "plugin:bt"},
+                ],
+                "direct": [
+                    {"url": "https://arxiv.org/abs/2401.00001", "password": "1234",
+                     "note": "Three-Body", "source": "plugin:doc"},
+                ],
+            }
+        },
+    }
+
+    adapter = make_adapter(["http://a"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload))
+    ) as client:
+        hits = await adapter.search("三体", client)
+
+    by_url = {h.url: h for h in hits}
+    assert "https://pan.baidu.com/" not in by_url
+    assert "https://pan.baidu.com/share/link?shareid=123" not in by_url
+    assert "https://auth.aliyundrive.com/login" not in by_url
+    assert by_url["https://pan.baidu.com/s/1AAA"].pwd == "ab12"
+    assert by_url["https://pan.baidu.com/s/1BBB?pwd=xy99"].pwd == "xy99"
+    assert by_url["https://pan.baidu.com/s/1CCC"].pwd is None
+    assert by_url["https://www.alipan.com/s/ValidShare1"].pwd == "8888"
+    assert by_url["magnet:?xt=urn:btih:0F0F45F06F13C55DF3384E4253FA6F69E99B73DF"].pwd is None
+    assert by_url["https://arxiv.org/abs/2401.00001"].pwd is None

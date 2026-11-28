@@ -30,9 +30,9 @@ import urllib.parse
 import httpx
 
 from ..core.config import cfg_float, cfg_int
-from ..parsing.extract import extract_from_text
+from ..parsing.extract import extract_from_text, html_to_text, page_title
 from ..core.models import RawHit
-from ..parsing.query import query_terms
+from ..parsing.query import query_info, term_present
 from ..parsing.routing import classify
 from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
@@ -72,11 +72,18 @@ DEFAULT_SITES: list[dict] = [
 ]
 
 _MAGNET_ATTR_RE = re.compile(r"magnet:\?[^\"'\s<>]+")
+_BTIH_RE = re.compile(r"btih:([A-Za-z0-9]+)", re.I)
 # HTML 里的 & 会被写成 &amp;，magnet 从页面抽出来时带着实体，两种形态都要认
 _DN_RE = re.compile(r"[?&](?:amp;)?dn=([^&]+)", re.I)
 _ANCHOR_RE = re.compile(r"<a\b[^>]*>(.*?)</a>", re.I | re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
 _ROW_SPLIT_RE = re.compile(r"</tr>", re.I)
+
+
+def _magnet_btih(url: str) -> str | None:
+    """提取磁力链接的小写 btih infohash（不依赖容易被截断的完整 URL 字符串）。"""
+    m = _BTIH_RE.search(url)
+    return m.group(1).lower() if m else None
 
 
 def prepare_html(html: str) -> str:
@@ -109,10 +116,11 @@ def _magnet_title(url: str) -> str | None:
 
 
 def row_titles(html: str) -> dict[str, str]:
-    """行内标题映射：magnet 所在那一行里最长的链接文本。
+    """行内标题映射：以小写 btih infohash 为键，映射到同一行最长的链接文本。
 
     实测 dmhy 的 magnet 里 dn= 是空的（发布名只在行内 <a> 文本里），
-    所以 dn 之外还需要这条兜底；nyaa 有 dn，但偶发缺失时同样受益。
+    而且 MAGNET_RE 遇到括号/标点会截断磁力串尾部的参数 —— 按 btih 查表
+    才能稳定命中同一行标题，不因原始 URL 形态差异返回 None。
     """
     out: dict[str, str] = {}
     for row in _ROW_SPLIT_RE.split(html):
@@ -129,7 +137,9 @@ def row_titles(html: str) -> dict[str, str]:
         if not best:
             continue
         for url in magnets:
-            out.setdefault(url, best[:300])
+            btih = _magnet_btih(url)
+            if btih:
+                out.setdefault(btih, best[:300])
     return out
 
 
@@ -220,7 +230,7 @@ class BtSearchAdapter(Adapter):
     async def _one_site(self, site: dict, kw: str, client: httpx.AsyncClient) -> list[RawHit]:
         name = site.get("name") or "bt"
         url = str(site["search"]).format(q=urllib.parse.quote(kw))
-        site_timeout = float(site.get("timeout") or self.page_timeout)
+        site_timeout = cfg_float(site, "timeout", self.page_timeout)
         async with self.sem:
             resp = await self._get(client, url, timeout=site_timeout)
         if resp is None or resp.status_code != 200:
@@ -261,15 +271,22 @@ class BtSearchAdapter(Adapter):
             resp = await self._get(client, page, timeout=self.page_timeout)
         if resp is None or resp.status_code != 200:
             return []
+        title = page_title(resp.text)
+        text = html_to_text(resp.text)
+        if not self._relevant(title or text, kw):
+            return []
         return publish_hits(self._extract(resp.text, name, page))
 
     @staticmethod
     def _relevant(text: str | None, kw: str) -> bool:
-        """详情页至少要有查询词，避免站点回退到"最新发布"。"""
+        """详情页至少要有核心主题词，避免站点回退到"最新发布"。"""
         if not text:
             return False
-        low = text.lower()
-        return any(t in low for t in query_terms(kw))
+        info = query_info(kw)
+        terms = info.required or info.terms
+        if not terms:
+            return False
+        return any(term_present(text, t) for t in terms)
 
     def _extract(self, html: str, name: str, origin: str) -> list[RawHit]:
         prepared = prepare_html(html)
@@ -282,8 +299,12 @@ class BtSearchAdapter(Adapter):
                 continue
             seen.add(hit.url)
             if hit.url.startswith("magnet:"):
-                title = _magnet_title(hit.url) or rows.get(hit.url)
+                btih = _magnet_btih(hit.url)
+                title = _magnet_title(hit.url) or (rows.get(btih) if btih else None)
                 if title:
                     hit = hit.model_copy(update={"title": title})
             out.append(hit)
         return out
+
+
+__all__ = ["BtSearchAdapter", "DEFAULT_SITES", "UA", "prepare_html", "row_titles"]

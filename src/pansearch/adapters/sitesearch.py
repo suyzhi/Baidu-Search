@@ -27,7 +27,7 @@ from ..core.http import DEFAULT_UA
 from ..core.config import cfg_bool, cfg_float, cfg_int
 from ..parsing.extract import extract_from_text, html_to_text, page_title
 from ..core.models import RawHit
-from ..parsing.query import query_terms
+from ..parsing.query import query_info, query_terms, term_present
 from ..parsing.routing import GENERAL_VERTICAL, classify
 from ..catalog import SiteEntry, SiteHealth, extract_detail_urls, load_catalog
 from .base import Adapter, publish_hits, register
@@ -103,12 +103,18 @@ class SiteSearchAdapter(Adapter):
         # 最近一次实际使用的站点，便于排查
         self.last_selected: list[str] = []
 
+    async def aclose(self) -> None:
+        if self._health is not None:
+            self._health.close()
+            self._health = None
+
     # ---- 站点选择：目录 + 垂直路由 ----
     def select_sites(self, kw: str) -> list[SiteEntry]:
         """按查询的垂直领域从目录里挑站点。
 
         覆盖"所有领域"意味着目录里会有几百个站，一次全打既慢又浪费；
-        所以先 classify 出领域，只打相关站 + 通用站。
+        所以先 classify 出领域，只打相关站 + 通用站，并结合运行时命中率
+        降权长期 0 产出站点（attempts >= 20 且 hits == 0）。
         """
         catalog = load_catalog()
         if not catalog:
@@ -118,9 +124,10 @@ class SiteSearchAdapter(Adapter):
                 entry.verified = True
 
         disabled = self._health.disabled() if self._health else set()
+        health_records = self._health.records() if self._health else {}
         verticals = set(classify(kw)) or {GENERAL_VERTICAL}
 
-        scored: list[tuple[int, int, str, SiteEntry]] = []
+        scored: list[tuple[int, int, float, str, SiteEntry]] = []
         for entry in catalog:
             if not (entry.search and entry.result_re and entry.verified):
                 continue
@@ -130,12 +137,21 @@ class SiteSearchAdapter(Adapter):
             specific = bool(site_v & verticals)
             if not specific and GENERAL_VERTICAL not in site_v:
                 continue
+            rec = health_records.get(entry.host)
+            chronic_zero = bool(rec and rec["attempts"] >= 20 and rec["hits"] == 0)
+            if rec and rec["attempts"] >= 5:
+                hit_rate = rec["ok_runs"] / rec["attempts"]
+                avg_hits = min(rec["hits"] / rec["attempts"], 10.0)
+                eff_yield = float(entry.link_yield) * (0.5 + hit_rate) + avg_hits
+            else:
+                eff_yield = float(entry.link_yield)
             # 排序键：① 垂直命中优先（通用站不能把垂直站挤掉）
-            #          ② 探测产出高的优先（yield 来自 probe，是真实测出来的）
-            scored.append((0 if specific else 1, -entry.link_yield, entry.name, entry))
+            #          ② 长期 0 产出站降权（attempts >= 20 且 hits == 0）
+            #          ③ 结合运行时命中率与探测 yield 排序
+            scored.append((0 if specific else 1, 1 if chronic_zero else 0, -eff_yield, entry.name, entry))
 
-        scored.sort(key=lambda x: x[:3])
-        picked = [entry for _, _, _, entry in scored]
+        scored.sort(key=lambda x: x[:4])
+        picked = [entry for _, _, _, _, entry in scored]
 
         # 配置里显式给的站点优先（便于临时测试某个站）
         explicit = self.cfg.get("sites")
@@ -158,21 +174,24 @@ class SiteSearchAdapter(Adapter):
                 if self._health:
                     self._health.record(site.host, 0, f"{type(result).__name__}")
                 continue
+            batch, err = result
             if self._health:
-                self._health.record(site.host, len(result or []))
-            for hit in result or []:
+                self._health.record(site.host, len(batch), err)
+            for hit in batch:
                 if hit.url in seen:
                     continue
                 seen.add(hit.url)
                 hits.append(hit)
         return hits
 
-    async def _one_site(self, site: SiteEntry, kw: str, client: httpx.AsyncClient) -> list[RawHit]:
+    async def _one_site(
+        self, site: SiteEntry, kw: str, client: httpx.AsyncClient
+    ) -> tuple[list[RawHit], str | None]:
         name = site.name or site.host
         search_tpl = site.search
         result_re = site.result_re
         if not search_tpl or not result_re:
-            return []
+            return [], None
         url = search_tpl.format(q=urllib.parse.quote(kw))
 
         async with self.site_sem:
@@ -181,10 +200,10 @@ class SiteSearchAdapter(Adapter):
                     url,
                     headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6"},
                 )
-            except httpx.HTTPError:
-                return []
+            except httpx.HTTPError as exc:
+                return [], f"{type(exc).__name__}: {exc}"
         if resp.status_code != 200:
-            return []
+            return [], f"HTTP {resp.status_code}"
 
         # 阶段 1：直接命中（搜索页偶尔就带网盘/磁力链接）+ 挑详情页
         hits = extract_from_text(resp.text, source=f"site:{name}", kind="forum", origin=url)
@@ -194,29 +213,32 @@ class SiteSearchAdapter(Adapter):
         # 阶段 2：跟进详情页
         if pages:
             hits.extend(await self._fetch_pages(pages, name, kw, client))
-        return hits
+        return hits, None
 
     @staticmethod
     def _relevant(title: str | None, kw: str) -> bool:
-        """详情页标题里至少要出现一个查询词。
+        """详情页标题里至少要出现一个核心主题词（跳过「破解/4K」等通用修饰词）。
 
         没有这道闸门会大量误收：实测中文软件站（果核剥壳/423Down/大眼仔）
-        对 "Omnisphere" 根本没有结果，页面会回退显示"最新推荐"内容，
-        于是 B站下载器、IObit 卸载工具这类页面被当成搜索结果收了进来。
-        命中**任意**一个查询词即可（搜 "Xfer Serum" 时标题只有 "Serum" 也算对）。
+        对 "Omnisphere" 没结果时回退显示"最新推荐"，对「MATLAB 破解」也会把
+        「IDM 破解版」放进来消耗详情页预算。
+        命中**任意**一个核心主题词即可（搜 "Xfer Serum" 时标题只有 "Serum" 也算对）。
         """
         if not title:
             return False
-        low = title.lower()
-        terms = query_terms(kw)     # 先去标点，否则「《三体》」这类查询永远过不了闸门
-        return any(t in low for t in terms)
+        info = query_info(kw)
+        terms = info.required or info.terms
+        if not terms:
+            return False
+        return any(term_present(title, t) for t in terms)
 
     async def _fetch_pages(self, pages: list[str], name: str, kw: str,
                            client: httpx.AsyncClient) -> list[RawHit]:
-        # 候选排序：**URL slug 里含查询词的排前面**。
+        # 候选排序：**URL slug 里含核心主题词的排前面**。
         # 实测 audioz 的 ?s=Serum 会先返回一堆 Kontakt/Roland 页面（它把"最新"
         # 也混进结果），真正的 Serum 帖子排在后面，候选位会被垃圾占满。
-        terms = query_terms(kw)
+        info = query_info(kw)
+        terms = info.required or info.terms or tuple(query_terms(kw))
 
         def slug_rank(url: str) -> int:
             low = url.lower()
@@ -277,3 +299,6 @@ class SiteSearchAdapter(Adapter):
                 continue
             out.append(url)
         return out
+
+
+__all__ = ["DEFAULT_SITES", "SiteSearchAdapter", "UA"]
