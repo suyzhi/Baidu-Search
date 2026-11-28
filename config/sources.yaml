@@ -18,7 +18,7 @@ sources:
   pansou:
     enabled: true
     kind: pansou
-    # 自建实例优先（scripts/start-pansou.sh 一键起 Docker）：
+    # 自建实例优先（scripts/docker/start-pansou.sh 一键起 Docker）：
     #   实测「三体」自建 374 条（百度 28）vs 公共 41 条（百度 1）；
     #   热缓存 0.17s，冷启动 8~30s。公共实例作兜底。
     instances:
@@ -178,7 +178,7 @@ sources:
       ddg: "https://html.duckduckgo.com/html/?q={q}"
       sogou: "https://www.sogou.com/web?query={q}"
       so360: "https://www.so.com/s?q={q}"
-      # 自建 SearXNG（scripts/start-searxng.sh）：**一个后端换回十几个引擎**，
+      # 自建 SearXNG（scripts/docker/start-searxng.sh）：**一个后端换回十几个引擎**，
       # 包括直连时 429/403 的 google/brave/qwant/mojeek。
       # 实测（2026-09-21，"三体 百度网盘"）：20 条结果，其中 6 条带 pan 链，
       # 还带出 rrdynb/zaodianying/ewang100 这类"资源讨论页"，正是阶段 2 要抓的。

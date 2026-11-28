@@ -18,10 +18,11 @@ PY="$PROJECT/.venv/bin/pansearch"
 INTERVAL="${PANSEARCH_INTERVAL_SECONDS:-21600}"
 LOG="$PROJECT/.cache/maintain-launchd.log"
 
+MODE="install"
 case "${1:-install}" in
   print)
-    # 只打印 plist，不安装 —— 便于先 review（plutil -lint 可直接校验）
-    MODE=print
+    # 只打印 plist，不安装，也绝不改动或删除已存在的 $PLIST —— 便于先 review（plutil -lint 可直接校验）
+    MODE="print"
     ;;
   uninstall)
     launchctl unload "$PLIST" >/dev/null 2>&1 || true
@@ -41,11 +42,14 @@ case "${1:-install}" in
     ;;
 esac
 
-[ -x "$PY" ] || { echo "找不到 $PY —— 先 uv venv && uv pip install -e ." >&2; exit 1; }
+if [ "$MODE" != "print" ]; then
+  [ -x "$PY" ] || { echo "找不到 $PY —— 先 uv venv && uv pip install -e ." >&2; exit 1; }
+fi
 
-mkdir -p "$(dirname "$PLIST")" "$PROJECT/.cache"
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
 
-cat > "$PLIST" <<PLISTEOF
+cat > "$TMP" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -69,12 +73,14 @@ cat > "$PLIST" <<PLISTEOF
 </plist>
 PLISTEOF
 
-if [ "${MODE:-install}" = "print" ]; then
-  cat "$PLIST"
-  rm -f "$PLIST"
-  echo "（上面就是将要安装的 launchd 配置，未加载。校验： plutil -lint <文件>）" >&2
+if [ "$MODE" = "print" ]; then
+  cat "$TMP"
+  echo "（上面就是将要安装的 launchd 配置，未加载也未改动现有 plist。校验： plutil -lint <文件>）" >&2
   exit 0
 fi
+
+mkdir -p "$(dirname "$PLIST")" "$PROJECT/.cache"
+mv "$TMP" "$PLIST"
 
 launchctl unload "$PLIST" >/dev/null 2>&1 || true
 launchctl load "$PLIST"

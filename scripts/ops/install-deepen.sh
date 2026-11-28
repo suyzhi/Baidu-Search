@@ -25,7 +25,11 @@ INTERVAL="${PANSEARCH_DEEPEN_INTERVAL:-7200}"
 ROUNDS="${PANSEARCH_DEEPEN_ROUNDS:-2}"
 PAGES="${PANSEARCH_DEEPEN_PAGES:-60}"
 
+MODE="install"
 case "${1:-install}" in
+  print)
+    MODE="print"
+    ;;
   uninstall)
     launchctl unload "$PLIST" >/dev/null 2>&1 || true
     rm -f "$PLIST"
@@ -38,7 +42,11 @@ case "${1:-install}" in
       echo "--- 最近日志 ---"
       tail -6 "$LOG" 2>/dev/null || echo "（还没跑过）"
       echo "--- 当前索引 ---"
-      (cd "$PROJECT" && .venv/bin/pansearch index stats 2>&1 | sed -n '2,3p')
+      (
+        cd "$PROJECT"
+        STATS_OUT="$(.venv/bin/pansearch index stats --fast 2>/dev/null || .venv/bin/pansearch index stats 2>&1)"
+        printf '%s\n' "$STATS_OUT" | sed -n '2,3p'
+      )
     else
       echo "未安装（$LABEL 不在 launchctl 列表里）"
     fi
@@ -51,10 +59,14 @@ case "${1:-install}" in
     ;;
 esac
 
-[ -x "$RUNNER" ] || { echo "找不到 $RUNNER" >&2; exit 1; }
-mkdir -p "$(dirname "$PLIST")" "$PROJECT/.cache"
+if [ "$MODE" != "print" ]; then
+  [ -x "$RUNNER" ] || { echo "找不到 $RUNNER" >&2; exit 1; }
+fi
 
-cat > "$PLIST" <<PLISTEOF
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+
+cat > "$TMP" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -77,6 +89,15 @@ cat > "$PLIST" <<PLISTEOF
 </dict>
 </plist>
 PLISTEOF
+
+if [ "$MODE" = "print" ]; then
+  cat "$TMP"
+  echo "（上面就是将要安装的 launchd 配置，未加载也未改动现有 plist。校验： plutil -lint <文件>）" >&2
+  exit 0
+fi
+
+mkdir -p "$(dirname "$PLIST")" "$PROJECT/.cache"
+mv "$TMP" "$PLIST"
 
 launchctl unload "$PLIST" >/dev/null 2>&1 || true
 launchctl load "$PLIST"

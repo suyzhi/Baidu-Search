@@ -23,22 +23,73 @@ CONCURRENCY="${CONCURRENCY:-20}"
 LATEST_PAGES="${LATEST_PAGES:-50}"     # 抓最新时每频道最多翻几页，翻不完的记成缺口下一轮补
 SWEEP_LIMIT="${SWEEP_LIMIT:-150}"      # 每轮最多巡检多少条
 SWEEP_DAILY_CAP="${SWEEP_DAILY_CAP:-3000}"
+PANSEARCH_BIN="${PANSEARCH_BIN:-.venv/bin/pansearch}"
+CACHE_DIR="${PANSEARCH_CACHE:-.cache}"
+LOCK_DIR="${DEEPEN_LOCK_DIR:-${CACHE_DIR}/deepen.lock.d}"
+LOG_FILE="${DEEPEN_LOG:-${CACHE_DIR}/deepen-launchd.log}"
+LOG_MAX_BYTES="${DEEPEN_LOG_MAX_BYTES:-5242880}"   # 5 MB
+
+mkdir -p "$CACHE_DIR"
+
+# 原子锁：防止 launchd 每小时触发与慢轮次重叠写库；若旧 PID 已退出则立即自动回收
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    return 0
+  fi
+  if [ -f "$LOCK_DIR/pid" ]; then
+    local old_pid
+    old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"
+      if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  HOLDER="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo '?')"
+  echo "=== 跳过：已有 deepen-index 在运行（PID ${HOLDER}）==="
+  exit 0
+fi
+trap 'rm -rf "$LOCK_DIR"' EXIT
+
+# 日志轮转（>5 MB 时 copy-truncate，保持 launchd 已打开的文件描述符有效）
+if [ -f "$LOG_FILE" ]; then
+  LOG_SIZE="$(wc -c < "$LOG_FILE" | tr -d ' ')"
+  if [ "${LOG_SIZE:-0}" -gt "$LOG_MAX_BYTES" ]; then
+    cp "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+    : > "$LOG_FILE"
+  fi
+fi
 
 echo "=== 抓最新 $(date '+%m-%d %H:%M:%S')（每频道最多 ${LATEST_PAGES} 页）==="
-.venv/bin/pansearch index crawl --pages "$LATEST_PAGES" --concurrency "$CONCURRENCY" 2>&1 | tail -2
+"$PANSEARCH_BIN" index crawl --pages "$LATEST_PAGES" --concurrency "$CONCURRENCY" 2>&1 | tail -2
 
-echo "开始深挖：${ROUNDS} 轮 × ${PAGES} 页/频道（并发 ${CONCURRENCY}）"
-for round in $(seq 1 "$ROUNDS"); do
-  echo "=== 第 $round/$ROUNDS 轮 $(date '+%m-%d %H:%M:%S') ==="
-  .venv/bin/pansearch index crawl --pages "$PAGES" --deepen --concurrency "$CONCURRENCY" 2>&1 | tail -2
-done
+if [ "$ROUNDS" -gt 0 ]; then
+  echo "开始深挖：${ROUNDS} 轮 × ${PAGES} 页/频道（并发 ${CONCURRENCY}）"
+  for round in $(seq 1 "$ROUNDS"); do
+    echo "=== 第 $round/$ROUNDS 轮 $(date '+%m-%d %H:%M:%S') ==="
+    ROUND_OUT="$("$PANSEARCH_BIN" index crawl --pages "$PAGES" --deepen --concurrency "$CONCURRENCY" 2>&1)"
+    printf '%s\n' "$ROUND_OUT" | tail -2
+    if printf '%s\n' "$ROUND_OUT" | grep -q '频道 0 个'; then
+      echo "所有频道已挖到底（频道 0 个），提前结束剩余深挖轮次"
+      break
+    fi
+  done
+fi
 
 if [ "$SWEEP_LIMIT" -gt 0 ]; then
   echo "=== 死链巡检 $(date '+%m-%d %H:%M:%S') ==="
-  .venv/bin/pansearch index sweep --limit "$SWEEP_LIMIT" --daily-cap "$SWEEP_DAILY_CAP" 2>&1 | tail -3 \
+  "$PANSEARCH_BIN" index sweep --limit "$SWEEP_LIMIT" --daily-cap "$SWEEP_DAILY_CAP" 2>&1 | tail -3 \
     || echo "巡检失败（不影响索引）"
 fi
 
-# 统计要全表扫描（十几 GB），只在最后跑一次
-.venv/bin/pansearch index stats 2>&1 | sed -n '2p'
+# 优先走 O(channels) 的 --fast 统计，避免 15GB 全表扫描；老版本 CLI 不支持时自动回退
+STATS_OUT="$("$PANSEARCH_BIN" index stats --fast 2>/dev/null || "$PANSEARCH_BIN" index stats 2>&1)"
+printf '%s\n' "$STATS_OUT" | sed -n '2p'
 echo "=== 完成 $(date '+%m-%d %H:%M:%S') ==="

@@ -16,37 +16,82 @@ set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 
 PORT="${SEARXNG_PORT:-8889}"
+BIND="${SEARXNG_BIND:-127.0.0.1}"
+READY_TIMEOUT="${SEARXNG_READY_TIMEOUT:-20}"
 NAME="searxng"
-TEMPLATE="config/searxng/settings.yml"
-RUNTIME=".cache/searxng/settings.yml"
+TEMPLATE="${SEARXNG_TEMPLATE:-config/searxng/settings.yml}"
+RUNTIME="${SEARXNG_RUNTIME:-.cache/searxng/settings.yml}"
 
 command -v docker >/dev/null || { echo "需要 docker（colima start 后再试）" >&2; exit 1; }
 docker info >/dev/null 2>&1 || colima start
 
 mkdir -p "$(dirname "$RUNTIME")"
-if [ "${1:-start}" = "rotate" ] || [ ! -f "$RUNTIME" ]; then
+PLACEHOLDER="CHANGEME-generated-by-start-searxng.sh"
+if [ "${1:-start}" = "rotate" ] || [ ! -f "$RUNTIME" ] || [ "$TEMPLATE" -nt "$RUNTIME" ]; then
   if [ ! -f "$TEMPLATE" ]; then
     echo "找不到模板 $TEMPLATE" >&2; exit 1
   fi
-  SECRET="$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
-  python3 - "$TEMPLATE" "$RUNTIME" "$SECRET" <<'PY'
-import pathlib, sys
-template, out, secret = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+  MODE_RENDER="fresh"
+  if [ "${1:-start}" != "rotate" ] && [ -f "$RUNTIME" ] && [ "$TEMPLATE" -nt "$RUNTIME" ]; then
+    MODE_RENDER="refresh"
+  fi
+  python3 - "$TEMPLATE" "$RUNTIME" "$PLACEHOLDER" "$MODE_RENDER" <<'PY'
+import pathlib, re, secrets, sys
+template, out, placeholder, mode = (
+    pathlib.Path(sys.argv[1]),
+    pathlib.Path(sys.argv[2]),
+    sys.argv[3],
+    sys.argv[4],
+)
+secret = ""
+if mode == "refresh" and out.exists():
+    prev = out.read_text(encoding="utf-8")
+    m = re.search(r'^\s*secret_key:\s*["\']?([^"\'\s#]+)["\']?', prev, re.M)
+    if m and m.group(1) and m.group(1) != placeholder:
+        secret = m.group(1)
+if not secret:
+    secret = secrets.token_hex(32)
+    action = "已生成运行时配置（随机 secret_key，长度 %d）" % len(secret)
+else:
+    action = "模板已更新，已同步运行时配置并保留既有 secret_key"
 text = template.read_text(encoding="utf-8")
-text = text.replace("CHANGEME-generated-by-start-searxng.sh", secret)
+text = text.replace(placeholder, secret)
 out.write_text(text, encoding="utf-8")
-print("已生成运行时配置（随机 secret_key，长度 %d）" % len(secret))
+print(action)
 PY
   chmod 600 "$RUNTIME" || true
 fi
 
+case "$RUNTIME" in
+  /*) RUNTIME_MOUNT="$RUNTIME" ;;
+  *)  RUNTIME_MOUNT="$(pwd)/$RUNTIME" ;;
+esac
+
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --restart unless-stopped \
-  -p "${PORT}:8080" \
-  -v "$(pwd)/$RUNTIME:/etc/searxng/settings.yml:ro" \
+  -p "${BIND}:${PORT}:8080" \
+  -v "${RUNTIME_MOUNT}:/etc/searxng/settings.yml:ro" \
   -e SEARXNG_BASE_URL="http://127.0.0.1:${PORT}/" \
   searxng/searxng:latest
 
-echo "已启动 searxng（端口 ${PORT}），首次启动约 5~10 秒。"
+if [ "$READY_TIMEOUT" -gt 0 ] && command -v curl >/dev/null 2>&1; then
+  ready=0
+  code="000"
+  for _ in $(seq 1 "$READY_TIMEOUT"); do
+    code="$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' "http://127.0.0.1:${PORT}/search?q=test&format=json" 2>/dev/null || echo 000)"
+    if [ "$code" = "200" ]; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ready" -eq 1 ]; then
+    echo "SearXNG HTTP JSON 接口已就绪（http://${BIND}:${PORT}）"
+  else
+    echo "警告：等待 ${READY_TIMEOUT}s 后 SearXNG 仍未返回 200（HTTP ${code}），请检查 docker logs ${NAME}" >&2
+  fi
+fi
+
+echo "已启动 searxng（监听 ${BIND}:${PORT}），首次启动约 5~10 秒。"
 echo "密钥在 ${RUNTIME}（已 gitignore），要换： $0 rotate"
 echo "验证： curl -s 'http://127.0.0.1:${PORT}/search?q=test&format=json' | head -c 200"

@@ -6,37 +6,87 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import os
+import sqlite3
+import tempfile
 import time
+from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 
-from ..adapters.telegram import TelegramAdapter
-from ..core.config import CACHE_DIR, verify_ttl_hours
+from ..core.config import CACHE_DIR, cache_dir, tg_index_db_path, verify_ttl_hours
+from ..core.logging import get_logger
+from ..core.models import RawHit, Resource, Status
+from ..index import store as index_store
+from ..index.parser import rows_to_hits
 from ..index.store import TgIndex
 from ..parsing.dedupe import build_resources
 from ..search.score import confidently_irrelevant, score_all
 from ..verify.cache import VerifyCache, dead_subset
 from ..verify.pool import VerifierPool
+from .maintain import rebuild_url
+
+logger = get_logger(__name__)
 
 SWEEP_STATE_PATH = CACHE_DIR / "sweep-state.json"
+_INITIAL_SWEEP_STATE_PATH = SWEEP_STATE_PATH
 SWEEP_KEYWORD_DAYS = 30
+# 同一网盘连续报错/超时达到该阈值，本轮熔断该网盘，避免风控下继续空打
+PAN_ERROR_BREAKER_THRESHOLD = 5
+# 兜底抽样最多检查多少个高产出 TG 频道、每个频道取最新几条消息
+_FALLBACK_TOP_CHANNELS = 20
+_FALLBACK_MSGS_PER_CHANNEL = 25
+
+
+def sweep_state_path() -> Path:
+    """动态解析巡检状态文件路径（兼容 monkeypatch 与 PANSEARCH_CACHE）。"""
+    if SWEEP_STATE_PATH != _INITIAL_SWEEP_STATE_PATH:
+        return Path(SWEEP_STATE_PATH)
+    return cache_dir() / "sweep-state.json"
+
+
+def _resolve_tg_db_path() -> Path:
+    path = tg_index_db_path()
+    if path.exists():
+        return path
+    cand = Path(index_store.DEFAULT_DB)
+    if cand != path and cand.exists():
+        return cand
+    return path
 
 
 def popular_keywords(
     cache: VerifyCache,
     *,
     limit: int = 40,
-    days: float = SWEEP_KEYWORD_DAYS,
+    days: float | None = SWEEP_KEYWORD_DAYS,
     now: float | None = None,
 ) -> list[str]:
-    """最近 days 天搜索次数最多的关键词（次数相同的按最近一次搜索排）。"""
-    since = (now or time.time()) - days * 86400
-    rows = cache.conn.execute(
-        "SELECT kw FROM search_log WHERE ts >= ? GROUP BY kw"
-        " ORDER BY COUNT(*) DESC, MAX(ts) DESC LIMIT ?",
-        (since, int(limit)),
-    ).fetchall()
-    return [kw for (kw,) in rows if str(kw).strip()]
+    """最近 days 天（None / <=0 表示全量历史）搜索次数最多的关键词。"""
+    pairs = cache.popular_keywords(days=days, limit=limit, now=now)
+    return [kw for kw, _cnt in pairs if str(kw).strip()]
+
+
+def _is_known_dead(pool: VerifierPool, res: Resource, fallback_dead: set[str] | None = None) -> bool:
+    """优先复用已打开的 pool.cache，避免每词重复开关 SQLite 连接。"""
+    cache = getattr(pool, "cache", None)
+    is_dead_fn = getattr(cache, "is_dead", None)
+    if callable(is_dead_fn):
+        return bool(is_dead_fn(res.key))
+    if fallback_dead is not None:
+        return res.key in fallback_dead
+    return res.key in dead_subset([res.key], getattr(cache, "path", None))
+
+
+def _keyword_queue(index: TgIndex, kw: str, per_keyword: int) -> list[Resource]:
+    rows = index.search(kw, limit=per_keyword * 2)
+    resources = build_resources(rows_to_hits(rows, kw))
+    score_all(resources, kw)
+    resources = [r for r in resources if not confidently_irrelevant(r, kw)]
+    resources.sort(key=lambda r: (-r.relevance, -r.score))
+    return resources[:per_keyword]
 
 
 def sweep_candidates(
@@ -45,54 +95,462 @@ def sweep_candidates(
     *,
     limit: int,
     per_keyword: int = 60,
-    index=None,
-) -> list:
-    """每个热门词在本地 TG 索引里排前 per_keyword 名、还没有有效缓存的链接。
+    index: TgIndex | None = None,
+    seen: set[str] | None = None,
+) -> list[Resource]:
+    """跨热门词**轮询（round-robin）**挑选排前、未缓存且未死链的链接。
 
-    已在永久死链表里的、验活缓存还没过期的、该网盘不支持验活的都跳过。
+    轮询可防止前 1~2 个高命中热词直接吃光本轮配额、饿死第 3~40 个关键词。
+    复用已打开的 `pool.cache` 做死链过滤，并以只读模式打开 `TgIndex`。
     """
+    if limit <= 0 or not keywords:
+        return []
+
     own = index is None
-    index = index or TgIndex()
-    picked, seen = [], set()
+    if index is None:
+        try:
+            index = TgIndex(_resolve_tg_db_path(), read_only=True)
+        except (FileNotFoundError, sqlite3.Error):
+            return []
+
+    picked: list[Resource] = []
+    seen_keys = seen if seen is not None else set()
     try:
-        for kw in keywords:
-            if len(picked) >= limit:
-                break
-            rows = index.search(kw, limit=per_keyword * 2)
-            resources = build_resources(TelegramAdapter._to_hits(rows, kw))
-            score_all(resources, kw)
-            resources = [r for r in resources if not confidently_irrelevant(r, kw)]
-            resources.sort(key=lambda r: (-r.relevance, -r.score))
-            resources = resources[:per_keyword]
-            dead = dead_subset([r.key for r in resources], getattr(pool.cache, "path", None))
-            for res in resources:
-                if res.key in seen or res.key in dead or not pool.supports(res.pan_type):
-                    continue
-                seen.add(res.key)
-                if pool.cached_result(res) is not None:
-                    continue
-                picked.append(res)
-                if len(picked) >= limit:
-                    break
+        queues = [_keyword_queue(index, kw, per_keyword) for kw in keywords]
     finally:
         if own:
             index.close()
+
+    cache = getattr(pool, "cache", None)
+    has_is_dead = callable(getattr(cache, "is_dead", None))
+    fallback_dead: set[str] | None = None
+    if not has_is_dead:
+        all_keys = [r.key for q in queues for r in q]
+        fallback_dead = dead_subset(all_keys, getattr(cache, "path", None))
+
+    cursors = [0] * len(queues)
+    active = list(range(len(queues)))
+    while active and len(picked) < limit:
+        next_active: list[int] = []
+        for qi in active:
+            if len(picked) >= limit:
+                break
+            queue = queues[qi]
+            pos = cursors[qi]
+            added = False
+            while pos < len(queue):
+                res = queue[pos]
+                pos += 1
+                if res.key in seen_keys:
+                    continue
+                if not pool.supports(res.pan_type):
+                    continue
+                if _is_known_dead(pool, res, fallback_dead):
+                    continue
+                seen_keys.add(res.key)
+                if pool.cached_result(res) is not None:
+                    continue
+                picked.append(res)
+                added = True
+                break
+            cursors[qi] = pos
+            if added and pos < len(queue):
+                next_active.append(qi)
+        active = next_active
+
     return picked
 
 
+def _recent_high_yield_tg_candidates(
+    pool: VerifierPool,
+    *,
+    limit: int,
+    index: TgIndex | None = None,
+    seen: set[str] | None = None,
+) -> list[Resource]:
+    """第 3 级兜底（上）：按高产出频道的 `(channel, msg_id DESC)` 索引取最新未验链接。
+
+    只读查询，严格走 `idx_tg_channel` 覆盖索引，绝不对 15GB `tg_messages` 做全表扫描。
+    """
+    if limit <= 0:
+        return []
+
+    own = index is None
+    if index is None:
+        try:
+            index = TgIndex(_resolve_tg_db_path(), read_only=True)
+        except (FileNotFoundError, sqlite3.Error):
+            return []
+
+    try:
+        ch_state = index.channel_state()
+        db_path = Path(index.path)
+    finally:
+        if own:
+            index.close()
+
+    if not db_path.exists():
+        return []
+
+    # 选出高产出频道（含链多、近来活跃），轮询抽取其最新消息
+    ranked_channels = [
+        ch
+        for ch, st in sorted(
+            ch_state.items(),
+            key=lambda kv: (
+                int(kv[1].get("link_count") or 0) > 0,
+                float(kv[1].get("last_crawl") or 0.0),
+                int(kv[1].get("link_count") or 0),
+            ),
+            reverse=True,
+        )
+        if int(st.get("link_count") or 0) > 0 or int(st.get("msg_count") or 0) > 0
+    ][:_FALLBACK_TOP_CHANNELS]
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    queues: list[list[Resource]] = []
+    try:
+        ro_db = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return []
+
+    try:
+        if not ranked_channels:
+            # 极小测试库可能只 upsert 过消息未 mark_channel：只取最近少量频道
+            ranked_channels = [
+                str(ch)
+                for (ch,) in ro_db.execute(
+                    "SELECT DISTINCT channel FROM tg_messages LIMIT ?",
+                    (_FALLBACK_TOP_CHANNELS,),
+                ).fetchall()
+            ]
+        for ch in ranked_channels:
+            rows = []
+            for channel, msg_id, posted_at, text, links_raw in ro_db.execute(
+                "SELECT channel, msg_id, posted_at, text, links FROM tg_messages"
+                " WHERE channel = ? AND links != '[]'"
+                " ORDER BY msg_id DESC LIMIT ?",
+                (ch, _FALLBACK_MSGS_PER_CHANNEL),
+            ).fetchall():
+                try:
+                    links = json.loads(links_raw) if links_raw else []
+                except ValueError:
+                    links = []
+                if links:
+                    rows.append({
+                        "channel": channel,
+                        "msg_id": msg_id,
+                        "posted_at": posted_at,
+                        "text": text,
+                        "links": links,
+                    })
+            if rows:
+                res_list = build_resources(rows_to_hits(rows, ""))
+                if res_list:
+                    queues.append(res_list)
+    except sqlite3.Error:
+        return []
+    finally:
+        ro_db.close()
+
+    picked: list[Resource] = []
+    seen_keys = seen if seen is not None else set()
+    cursors = [0] * len(queues)
+    active = list(range(len(queues)))
+    while active and len(picked) < limit:
+        next_active: list[int] = []
+        for qi in active:
+            if len(picked) >= limit:
+                break
+            queue = queues[qi]
+            pos = cursors[qi]
+            added = False
+            while pos < len(queue):
+                res = queue[pos]
+                pos += 1
+                if res.key in seen_keys or not pool.supports(res.pan_type):
+                    continue
+                if _is_known_dead(pool, res):
+                    continue
+                seen_keys.add(res.key)
+                if pool.cached_result(res) is not None:
+                    continue
+                picked.append(res)
+                added = True
+                break
+            cursors[qi] = pos
+            if added and pos < len(queue):
+                next_active.append(qi)
+        active = next_active
+    return picked
+
+
+def _expired_live_cache_candidates(
+    pool: VerifierPool,
+    *,
+    limit: int,
+    ttl_hours: float,
+    now: float | None = None,
+    seen: set[str] | None = None,
+) -> list[Resource]:
+    """第 3 级兜底（下）：从验活缓存中拾取已过期的非死链条目进行复验。"""
+    if limit <= 0:
+        return []
+    cache = getattr(pool, "cache", None)
+    stale_fn = getattr(cache, "stale", None)
+    if not callable(stale_fn):
+        return []
+    ref_now = time.time() if now is None else float(now)
+    try:
+        entries = stale_fn(
+            older_than_hours=ttl_hours,
+            limit=max(limit * 3, limit),
+            dead_retry_days=30.0,
+            now=ref_now,
+        )
+    except TypeError:
+        entries = stale_fn(older_than_hours=ttl_hours, limit=max(limit * 3, limit))
+
+    seen_keys = seen if seen is not None else set()
+    hits: list[RawHit] = []
+    for entry in entries:
+        status = str(entry.get("status") or "")
+        if status in (Status.DEAD.value, Status.NOT_FOUND.value):
+            continue
+        url = rebuild_url(entry.get("key"))
+        if not url:
+            continue
+        hits.append(RawHit(source="sweep:stale", kind="recheck", url=url, pwd=entry.get("pwd")))
+
+    picked: list[Resource] = []
+    for res in build_resources(hits):
+        if res.key in seen_keys or not pool.supports(res.pan_type):
+            continue
+        if _is_known_dead(pool, res):
+            continue
+        seen_keys.add(res.key)
+        picked.append(res)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def collect_sweep_candidates(
+    pool: VerifierPool,
+    cache: VerifyCache,
+    *,
+    limit: int,
+    keyword_limit: int = 40,
+    per_keyword: int = 60,
+    days: float = SWEEP_KEYWORD_DAYS,
+    index: TgIndex | None = None,
+    now: float | None = None,
+) -> tuple[list[Resource], dict]:
+    """三级候选取样，确保巡检绝不因近 30 天无搜索记录而空转。
+
+    Tier 1: 近 30 天 `search_log` 热门词（轮询取样）
+    Tier 2: 全历史 `search_log` 热门词（补足/兜底）
+    Tier 3: 最新高产出 TG 频道未验链接 → 过期活链缓存条目
+    """
+    if limit <= 0:
+        return [], {"keywords": 0, "tier": "none", "tiers_used": []}
+
+    picked: list[Resource] = []
+    seen: set[str] = set()
+    tiers_used: list[str] = []
+    tried_kws: set[str] = set()
+
+    # Tier 1: 近 30 天热门词
+    kws_recent = popular_keywords(cache, limit=keyword_limit, days=days, now=now)
+    if kws_recent:
+        batch = sweep_candidates(
+            pool,
+            kws_recent,
+            limit=limit,
+            per_keyword=per_keyword,
+            index=index,
+            seen=seen,
+        )
+        tried_kws.update(kws_recent)
+        if batch:
+            picked.extend(batch)
+            tiers_used.append("recent_30d")
+
+    # Tier 2: 全历史搜索词（当 Tier 1 为空或候选不足时补齐）
+    kws_all: list[str] = []
+    if len(picked) < limit:
+        kws_all = [
+            kw
+            for kw in popular_keywords(cache, limit=keyword_limit, days=None, now=now)
+            if kw not in tried_kws
+        ]
+        if kws_all:
+            batch = sweep_candidates(
+                pool,
+                kws_all,
+                limit=limit - len(picked),
+                per_keyword=per_keyword,
+                index=index,
+                seen=seen,
+            )
+            tried_kws.update(kws_all)
+            if batch:
+                picked.extend(batch)
+                tiers_used.append("all_time_search")
+
+    # Tier 3a: 高产出 TG 频道最新未验链接
+    if len(picked) < limit:
+        batch = _recent_high_yield_tg_candidates(
+            pool, limit=limit - len(picked), index=index, seen=seen
+        )
+        if batch:
+            picked.extend(batch)
+            tiers_used.append("tg_recent")
+
+    # Tier 3b: 过期活链缓存
+    if len(picked) < limit:
+        ttl = verify_ttl_hours()
+        batch = _expired_live_cache_candidates(
+            pool, limit=limit - len(picked), ttl_hours=ttl, now=now, seen=seen
+        )
+        if batch:
+            picked.extend(batch)
+            tiers_used.append("stale_cache")
+
+    primary_tier = tiers_used[0] if tiers_used else "empty"
+    return picked, {
+        "keywords": len(tried_kws),
+        "keywords_recent": len(kws_recent),
+        "keywords_all_time": len(kws_all),
+        "tier": primary_tier,
+        "tiers_used": tiers_used,
+    }
+
+
+# ------------------------------------------------------------------ 原子状态读写
 def _sweep_used_today(today: str) -> int:
     try:
-        state = json.loads(SWEEP_STATE_PATH.read_text(encoding="utf-8"))
+        state = json.loads(sweep_state_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
     return int(state.get("checked") or 0) if state.get("date") == today else 0
 
 
+def _atomic_write_json(target: Path, data: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _save_sweep_used(today: str, checked: int) -> None:
-    SWEEP_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SWEEP_STATE_PATH.write_text(
-        json.dumps({"date": today, "checked": checked}), encoding="utf-8"
-    )
+    target = sweep_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = target.with_suffix(target.suffix + ".lock")
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            _atomic_write_json(target, {"date": today, "checked": int(checked)})
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _add_sweep_used(today: str, delta: int) -> int:
+    """在文件锁保护下原子累加当日已巡检条数，避免并发巡检丢计数。"""
+    target = sweep_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = target.with_suffix(target.suffix + ".lock")
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            current = _sweep_used_today(today)
+            total = current + max(0, int(delta))
+            _atomic_write_json(target, {"date": today, "checked": total})
+            return total
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+# ------------------------------------------------------------------ 熔断验活执行
+async def _verify_with_circuit_breaker(
+    pool: VerifierPool,
+    resources: list[Resource],
+    *,
+    budget: float,
+    error_threshold: int = PAN_ERROR_BREAKER_THRESHOLD,
+    per_item_timeout: float = 20.0,
+) -> dict:
+    """按网盘分队列并行验活；单网盘连续错误/超时 >= error_threshold 时本轮熔断。"""
+    by_pan: dict[str, list[Resource]] = defaultdict(list)
+    for res in resources:
+        by_pan[res.pan_type.value].append(res)
+
+    deadline = time.monotonic() + max(0.1, float(budget))
+    tripped: list[str] = []
+    breaker_skipped: dict[str, int] = {}
+    timed_out = False
+    extra_errors = 0
+
+    async def _run_pan(pan: str, items: list[Resource]) -> None:
+        nonlocal timed_out, extra_errors
+        consec_errors = 0
+        for idx, res in enumerate(items):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            item_limit = min(per_item_timeout, remaining)
+            try:
+                result = await asyncio.wait_for(
+                    pool.verify(res, use_cache=False), timeout=item_limit
+                )
+                is_err = result.status is Status.UNKNOWN or result.method == "circuit_open"
+            except asyncio.TimeoutError:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                is_err = True
+                extra_errors += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("巡检验活异常（pan=%s, key=%s）：%s", pan, res.key, exc)
+                is_err = True
+                extra_errors += 1
+
+            if is_err:
+                consec_errors += 1
+                if error_threshold > 0 and consec_errors >= error_threshold:
+                    tripped.append(pan)
+                    skipped = len(items) - idx - 1
+                    if skipped > 0:
+                        breaker_skipped[pan] = skipped
+                    logger.warning(
+                        "网盘 %s 连续 %d 次验活异常/超时，本轮熔断（跳过剩余 %d 条）",
+                        pan,
+                        consec_errors,
+                        skipped,
+                    )
+                    break
+            else:
+                consec_errors = 0
+
+    await asyncio.gather(*(_run_pan(pan, items) for pan, items in by_pan.items()))
+    return {
+        "tripped": sorted(tripped),
+        "breaker_skipped": breaker_skipped,
+        "timed_out": timed_out,
+        "extra_errors": extra_errors,
+    }
 
 
 async def run_sweep(
@@ -102,9 +560,16 @@ async def run_sweep(
     budget: float = 240.0,
     keywords: int = 40,
     cache: VerifyCache | None = None,
+    index: TgIndex | None = None,
+    error_breaker: int = PAN_ERROR_BREAKER_THRESHOLD,
+    now: float | None = None,
 ) -> dict:
     """死链巡检一轮：返回 {candidates, checked, alive, dead, used_today, ...}。"""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = (
+        datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        if now is not None
+        else datetime.now().strftime("%Y-%m-%d")
+    )
     used = _sweep_used_today(today)
     room = max(0, min(limit, daily_cap - used))
     report: dict = {"used_today": used, "daily_cap": daily_cap}
@@ -116,27 +581,43 @@ async def run_sweep(
     cache = cache or VerifyCache(ttl_hours=verify_ttl_hours())
     started = time.monotonic()
     try:
-        kws = popular_keywords(cache, limit=keywords)
-        report["keywords"] = len(kws)
         async with VerifierPool(cache=cache) as pool:
-            resources = await asyncio.to_thread(sweep_candidates, pool, kws, limit=room)
+            resources, meta = await asyncio.to_thread(
+                collect_sweep_candidates,
+                pool,
+                cache,
+                limit=room,
+                keyword_limit=keywords,
+                index=index,
+                now=now,
+            )
+            report["keywords"] = meta["keywords"]
+            report["source"] = meta["tier"]
+            report["tiers_used"] = meta["tiers_used"]
             report["candidates"] = len(resources)
+            cb_info = {"tripped": [], "breaker_skipped": {}, "timed_out": False, "extra_errors": 0}
             if resources:
-                try:
-                    await asyncio.wait_for(pool.verify_all(resources, budget=0), timeout=budget)
-                except asyncio.TimeoutError:
+                cb_info = await _verify_with_circuit_breaker(
+                    pool,
+                    resources,
+                    budget=budget,
+                    error_threshold=error_breaker,
+                )
+                if cb_info["timed_out"]:
                     report["timeout"] = f"超过本轮预算 {budget:g}s，保留已完成部分"
+                if cb_info["tripped"]:
+                    report["breaker_tripped"] = cb_info["tripped"]
+                    report["breaker_skipped"] = cb_info["breaker_skipped"]
             stats = pool.stats
         checked = int(stats.get("checked", 0))
         report.update({
             "checked": checked,
-            "alive": stats.get("alive", 0),
-            "dead": stats.get("dead", 0),
-            "other": stats.get("error", 0),
+            "alive": int(stats.get("alive", 0)),
+            "dead": int(stats.get("dead", 0)),
+            "other": int(stats.get("error", 0)) + int(cb_info["extra_errors"]),
             "seconds": round(time.monotonic() - started, 1),
         })
-        report["used_today"] = used + checked
-        _save_sweep_used(today, used + checked)
+        report["used_today"] = _add_sweep_used(today, checked)
     finally:
         if own:
             cache.close()
@@ -144,9 +625,12 @@ async def run_sweep(
 
 
 __all__ = [
+    "PAN_ERROR_BREAKER_THRESHOLD",
     "SWEEP_KEYWORD_DAYS",
     "SWEEP_STATE_PATH",
+    "collect_sweep_candidates",
     "popular_keywords",
     "run_sweep",
     "sweep_candidates",
+    "sweep_state_path",
 ]

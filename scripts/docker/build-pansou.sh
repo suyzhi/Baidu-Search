@@ -34,15 +34,15 @@ fi
 # ---- 1. 让没有 buildx 的经典构建器也能构建 ----
 ARCH="$(uname -m)"; [ "$ARCH" = "arm64" ] || ARCH="amd64"
 python3 - "$SRC_DIR" "$ARCH" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 src, arch = pathlib.Path(sys.argv[1]), sys.argv[2]
 nl = chr(10)                      # 用 chr(10) 而不是 \n：避免脚本被 shell/python 两层转义咬到
 t = (src / "Dockerfile").read_text()
-t = t.replace("FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder",
-              "FROM golang:1.24-alpine AS builder")
+t = re.sub(r'^(\s*FROM\s+)--platform=\S+\s+', r'\1', t, flags=re.M)
 t = t.replace("GOARCH=${TARGETARCH}", "GOARCH=" + arch)
-t = t.replace("RUN go mod download",
-              "ENV GOPROXY=https://goproxy.cn,direct" + nl + "RUN go mod download", 1)
+if "ENV GOPROXY=" not in t:
+    t = t.replace("RUN go mod download",
+                  "ENV GOPROXY=https://goproxy.cn,direct" + nl + "RUN go mod download", 1)
 (src / "Dockerfile.local").write_text(t)
 print("Dockerfile.local 已生成（arch=%s）" % arch)
 PY
@@ -75,11 +75,14 @@ PY
 }
 
 BUILD_LOG="$(mktemp)"
+trap 'rm -f "$BUILD_LOG"' EXIT
+BUILD_OK=0
 for attempt in 1 2 3; do
   patch_imports
   echo "构建 ${IMAGE}（第 ${attempt} 次）…"
   if docker build -f "$SRC_DIR/Dockerfile.local" -t "$IMAGE" "$SRC_DIR" >"$BUILD_LOG" 2>&1; then
     echo "构建成功"
+    BUILD_OK=1
     break
   fi
   # 注意 set -e：grep 没匹配时返回 1，要 || true，否则脚本静默退出
@@ -98,6 +101,10 @@ main.write_text(t)
 PY
   done
 done
+if [ "$BUILD_OK" -ne 1 ]; then
+  echo "构建未成功：重试 3 次后仍失败" >&2
+  exit 1
+fi
 docker image inspect "$IMAGE" >/dev/null || { echo "构建未成功" >&2; exit 1; }
 
 echo

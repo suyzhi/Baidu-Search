@@ -21,15 +21,15 @@ if [ "${PANSOU_IMAGE:-}" = "" ] && docker image inspect pansou:local >/dev/null 
   IMAGE="pansou:local"
 fi
 PORT="${PANSOU_PORT:-8888}"
+BIND="${PANSOU_BIND:-127.0.0.1}"
+READY_TIMEOUT="${PANSOU_READY_TIMEOUT:-30}"
 
 # 频道清单与插件清单取自 PanSou 官方 docker-compose.yml
 CHANNELS="tgsearchers7,Aliyun_4K_Movies,yunpanx,yp123pan,yunpanxunlei,tianyifc,peccxinpd,gotopan,PanjClub,baicaoZY,MCPH02,MCPH03,bdwpzhpd,Q66Share,ucwpzy,shareAliyun,Quark_Movies,XiangxiuNBB,ucquark,xx123pan,yingshifenxiang123,zyfb123,Lsp115,taoxgzy,Channel_Shares_115,vip115hot,wp123zy,yunpan139,yunpan189,yunpanuc,yydf_hzl,leoziyuan,yoyokuakeduanju,TG654TG,QukanMovie,yeqingjie_GJG666,movielover8888_film3,Baidu_netdisk,D_wusun,FLMdongtianfudi,KaiPanshare,rjyxfx,PikPak_Share_Channel,newproductsourcing,QuarkFree,yunpanNB,kkdj001,xxzlzn,pxyunpanxunlei,jxwpzy,kuakedongman,xiangnikanj,solidsexydoll,guoman4K,zdqxm,kduanju,cilidianying,CBduanju,SharePanFilms,dzsgx,BooksRealm,douerpan,Netdisk_Movies,yunpanquark,ciliziyuanku,jzmm_123pan,wpan8,mqte5,regengguangya,regeng115,regeng123,yy80986098,pan_guangya,guangyapan_episode,guangya_hdhive,guangyapindao,quark_res,domgmingapk,dianying4k,tgbokee,ucshare,gokuapan,WFYSFX03,gimy100,gimy115iso,fcij5,xvth5,xuexiziliaobaibaoku,phzvip,jdbigdiscount,youxigs,zhoulanziyuan,seedhub_pro,jnjy_5,xxziliao,wpzyk,ruanjianfenxiang77,jpnd5,XunLeiPinDao,a123fxme,WPpindao,kuyupan,djya5,zh_vip,gdsharing,guangyaya2026,alyp_17362,baidyunpan,yunpans,rbzhwpzy"
 
-# 插件清单 = 官方 docker-compose 的 68 个 + 上游仓库里**我们此前没开**的 41 个。
-# 实测（2026-09-21）：容器里只开了 68 个，而 GitHub 上 fish2018/pansou 的 plugin/ 目录有 111 个
-# （其中 plugin.go 是源码、javdb 是成人站，两者不收），也就是说**三分之一的网盘搜索站从来没被查过**。
+# 插件清单 = 官方 docker-compose 的 68 个 + 上游仓库里可编译的 40 个（剔除上游无 .go 半成品 pioz）。
 # 每个插件都对应一个独立的网盘搜索站点，开着不用的代价只是慢一点的查询。
-PLUGINS="dyyjpro,duoduo,djgou,feikuai,gaoqing888,gying,hdmoli,haitunsou,hunhepan,ikantv,jutoushe,kkv,dy4k,libvio,lingjisp,lou1,melost,meitizy,miosou,nyaa,ouge,panlian,pansearch,qqpd,quark4k,quarksoo,quarktv,qupanshe,sousou,thepiratebay,ting77,wanou,weibo,xb6v,xiaokupan,xiaozhang,xiaoyu,yingso,yulinshufa,yunso,yunsou,zlxapp,zxzj,rrbt,quarkres,diduan,erxiao,huban,labi,muou,shandian,zhizhen,clxiong,cyg,jsnoteclub,duanjuw,dyyj,nsgame,cldi,clmao,susu,u3c3,5266ys,dygang,leso,btbtlb,aipan,sopanya,javdb,ahhhhfs,aikanzy,alupan,ash,bixin,buerchen,daishudj,discourse,haisou,hdr4k,hjzhencai,jikepan,jupansou,kkmao,kpkuang,leijing,miaoso,mikuclub,mizixing,pan365,pan666,panta,panwiki,panyq,panzun,pianku,pioz,qingying,qiwei,qupansou,sdso,wuji,xdpan,xdyh,xiaoji,xinjuc,xuexizhinan,xys,yiove,ypfxw,yuhuage"
+PLUGINS="dyyjpro,duoduo,djgou,feikuai,gaoqing888,gying,hdmoli,haitunsou,hunhepan,ikantv,jutoushe,kkv,dy4k,libvio,lingjisp,lou1,melost,meitizy,miosou,nyaa,ouge,panlian,pansearch,qqpd,quark4k,quarksoo,quarktv,qupanshe,sousou,thepiratebay,ting77,wanou,weibo,xb6v,xiaokupan,xiaozhang,xiaoyu,yingso,yulinshufa,yunso,yunsou,zlxapp,zxzj,rrbt,quarkres,diduan,erxiao,huban,labi,muou,shandian,zhizhen,clxiong,cyg,jsnoteclub,duanjuw,dyyj,nsgame,cldi,clmao,susu,u3c3,5266ys,dygang,leso,btbtlb,aipan,sopanya,javdb,ahhhhfs,aikanzy,alupan,ash,bixin,buerchen,daishudj,discourse,haisou,hdr4k,hjzhencai,jikepan,jupansou,kkmao,kpkuang,leijing,miaoso,mikuclub,mizixing,pan365,pan666,panta,panwiki,panyq,panzun,pianku,qingying,qiwei,qupansou,sdso,wuji,xdpan,xdyh,xiaoji,xinjuc,xuexizhinan,xys,yiove,ypfxw,yuhuage"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "未找到 docker。先安装：brew install colima docker" >&2
@@ -67,7 +67,7 @@ docker volume create pansou-cache >/dev/null
 #     （实测 Omnisphere 只剩 12 条），10s 又让每次冷查询都要等满 10s。
 #   （注释不能写在下面的续行中间：会截断 docker run，报 "requires at least 1 argument"）
 docker run -d --name pansou --restart unless-stopped \
-  -p "${PORT}:8888" \
+  -p "${BIND}:${PORT}:8888" \
   -v pansou-cache:/app/cache \
   -e PORT=8888 \
   -e AUTH_ENABLED=false \
@@ -80,6 +80,25 @@ docker run -d --name pansou --restart unless-stopped \
   -e ASYNC_MAX_BACKGROUND_WORKERS=80 \
   "$IMAGE"
 
+# HTTP 就绪探针（默认等待最多 30s，避免容器刚启动立刻查询撞连接拒绝）
+if [ "$READY_TIMEOUT" -gt 0 ] && command -v curl >/dev/null 2>&1; then
+  ready=0
+  code="000"
+  for _ in $(seq 1 "$READY_TIMEOUT"); do
+    code="$(curl -s -o /dev/null --max-time 2 -w '%{http_code}' "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || echo 000)"
+    if [ "$code" != "000" ]; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [ "$ready" -eq 1 ]; then
+    echo "PanSou HTTP 已就绪（http://${BIND}:${PORT}，HTTP ${code}）"
+  else
+    echo "警告：等待 ${READY_TIMEOUT}s 后 PanSou 仍未响应 HTTP，请检查 docker logs pansou" >&2
+  fi
+fi
+
 echo
-echo "已启动。首次查询需要 8~30 秒（冷启动加载全部插件），之后走缓存约 0.2 秒。"
+echo "已启动（监听 ${BIND}:${PORT}）。首次查询需要 8~30 秒（冷启动加载全部插件），之后走缓存约 0.2 秒。"
 echo "验证： curl -s 'http://127.0.0.1:${PORT}/api/search?kw=三体' | head -c 300"

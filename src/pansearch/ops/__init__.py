@@ -1,5 +1,12 @@
-"""后台运维层：定时索引维护与热门词死链巡检。"""
+"""后台运维层：定时索引维护、热门词死链巡检与只读系统诊断。"""
 
+from .doctor import (
+    DoctorCheck,
+    DoctorReport,
+    collect_status,
+    reset_status_cache,
+    run_doctor,
+)
 from .maintain import (
     LATEST_PAGES,
     LOCK_PATH,
@@ -9,37 +16,54 @@ from .maintain import (
     acquire_lock,
     last_run_age_hours,
     load_state,
+    lock_path,
+    pid_is_alive,
     rebuild_url,
     release_lock,
     run_maintenance,
     save_state,
     stale_resources,
+    state_path,
 )
 from .sweep import (
+    PAN_ERROR_BREAKER_THRESHOLD,
     SWEEP_KEYWORD_DAYS,
     SWEEP_STATE_PATH,
+    collect_sweep_candidates,
     popular_keywords,
     run_sweep,
     sweep_candidates,
+    sweep_state_path,
 )
 
 __all__ = [
     "LATEST_PAGES",
     "LOCK_PATH",
     "LOCK_STALE_SECONDS",
+    "PAN_ERROR_BREAKER_THRESHOLD",
     "STATE_PATH",
     "SWEEP_KEYWORD_DAYS",
     "SWEEP_STATE_PATH",
+    "DoctorCheck",
+    "DoctorReport",
     "MaintainReport",
     "acquire_lock",
+    "collect_status",
+    "collect_sweep_candidates",
     "last_run_age_hours",
     "load_state",
+    "lock_path",
+    "pid_is_alive",
     "popular_keywords",
     "rebuild_url",
     "release_lock",
+    "reset_status_cache",
+    "run_doctor",
     "run_maintenance",
     "run_sweep",
     "save_state",
     "stale_resources",
+    "state_path",
     "sweep_candidates",
+    "sweep_state_path",
 ]
