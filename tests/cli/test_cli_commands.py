@@ -279,6 +279,51 @@ def test_search_exports_json_csv_md_and_empty_results(tmp_path, monkeypatch):
     assert "暂无匹配结果" in em.read_text(encoding="utf-8")
 
 
+def test_export_csv_neutralizes_formula_injection_prefixes(tmp_path):
+    """CLI export_csv 与 Web 导出保持一致，对 = + - @ \\t \\r 前导单元格加单引号中和。"""
+    items = [
+        _make_resource(
+            key="quark:f1",
+            pan_type=PanType.QUARK,
+            url="https://pan.quark.cn/s/f1",
+            surl=None,
+            title="=HYPERLINK(\"http://evil\",\"click\")",
+            pwd="+1234",
+            sources=["-tg:bad"],
+            origins=["@SUM(A1:A2)"],
+            size="\t10GB",
+        ),
+        _make_resource(
+            key="quark:f2",
+            pan_type=PanType.QUARK,
+            url="https://pan.quark.cn/s/f2",
+            surl=None,
+            title="\r=1+1",
+            pwd="abcd",
+            sources=["tg:normal"],
+            origins=["https://t.me/demo/1"],
+            size="12.3GB",
+        ),
+    ]
+    out = tmp_path / "safe.csv"
+    cli_render.export_csv(out, items)
+
+    with out.open("r", encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    assert rows[0]["标题"] == "'=HYPERLINK(\"http://evil\",\"click\")"
+    assert rows[0]["提取码"] == "'+1234"
+    assert rows[0]["来源"] == "'-tg:bad"
+    assert rows[0]["来源页面"] == "'@SUM(A1:A2)"
+    assert rows[0]["大小"] == "'\t10GB"
+    # 正常值不受影响；\r 前导也被中和
+    assert rows[1]["标题"] == "'\r=1+1"
+    assert rows[1]["提取码"] == "abcd"
+    assert rows[1]["来源"] == "tg:normal"
+    assert rows[1]["来源页面"] == "https://t.me/demo/1"
+    assert rows[1]["大小"] == "12.3GB"
+
+
 def test_search_json_stdout_clean_and_copy(monkeypatch):
     item = _make_resource(
         pan_type=PanType.QUARK,

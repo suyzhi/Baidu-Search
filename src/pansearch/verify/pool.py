@@ -402,23 +402,28 @@ class VerifierPool:
             started += 1
         return started
 
-    def peek(self, res: Resource) -> VerifyResult | None:
-        """已完成的提前验活结果（没有或未完成返回 None），供流式预览使用。"""
-        task = self._early.get(self._early_key(res))
-        if task is None or not task.done() or task.cancelled() or task.exception():
-            return None
-        return task.result()
-
-    def _apply_early(self, res: Resource, result: VerifyResult) -> None:
-        # 统计已在副本验活时计过，这里只回填
+    @staticmethod
+    def _adjust_early_result(res: Resource, result: VerifyResult) -> VerifyResult:
         if (
             res.pan_type is PanType.TIANYI
             and res.pwd
             and result.status is Status.NEED_PWD
         ):
-            result = result.model_copy(
+            return result.model_copy(
                 update={"status": Status.ALIVE, "note": None, "pwd_verified": False}
             )
+        return result
+
+    def peek(self, res: Resource) -> VerifyResult | None:
+        """已完成的提前验活结果（没有或未完成返回 None），供流式预览使用。"""
+        task = self._lookup_early(res)
+        if task is None or not task.done() or task.cancelled() or task.exception():
+            return None
+        return self._adjust_early_result(res, task.result())
+
+    def _apply_early(self, res: Resource, result: VerifyResult) -> None:
+        # 统计已在副本验活时计过，这里只回填
+        result = self._adjust_early_result(res, result)
         res.verify = result
         self._apply_hints(res, result)
 

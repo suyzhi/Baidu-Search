@@ -820,3 +820,72 @@ async def test_early_prefetch_dedupes_by_key_for_non_pwd_verifiers_only(tmp_path
     finally:
         await pool.__aexit__()
         cache.close()
+
+
+async def test_peek_uses_lookup_early_for_non_pwd_verifiers_and_respects_pwd_verifiers(tmp_path):
+    """peek() 走 _lookup_early：不验码网盘（夸克/天翼/百度旁路）可跨提取码预览复用，115 仍按 (key, pwd) 隔离。"""
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "quark.cn" in url:
+            return httpx.Response(200, json={"status": 200, "code": 0, "data": {"title": "夸克预览"}})
+        if "getShareInfoByCodeV2" in url:
+            return httpx.Response(
+                200,
+                text="<shareVO><fileName>天翼预览</fileName><needAccessCode>1</needAccessCode></shareVO>",
+            )
+        if "115.com" in url:
+            return httpx.Response(200, json={"state": False, "errno": 4100012})
+        if "/share/verify" in url:
+            return httpx.Response(200, json={"errno": -62})
+        if "/api/shorturlinfo" in url:
+            return httpx.Response(200, json={"errno": -9, "title": "百度预览"})
+        return httpx.Response(200, json={})
+
+    cache = VerifyCache(tmp_path / "c.sqlite3")
+    pool = VerifierPool(
+        cfg={
+            "retries": 0,
+            "timeout": 5,
+            "rate_limit_qps": 0,
+            "share_verify_bypass_threshold": 1,
+            "share_verify_bypass_cooldown": 600.0,
+        },
+        cache=cache,
+    )
+    await pool.__aenter__()
+    await pool._client.aclose()
+    await pool.baidu._client.aclose()
+    pool._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pool.baidu._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    pool.baidu._warmed = True
+
+    try:
+        await pool.verify(make_resource("https://pan.baidu.com/s/1PeekBypass00001", "1234"))
+        assert pool.baidu.share_verify_bypassed is True
+
+        q_no_pwd = make_resource("https://pan.quark.cn/s/qpeekdedupe01")
+        ty_no_pwd = make_resource("https://cloud.189.cn/t/typeekdedupe1")
+        bd_no_pwd = make_resource("https://pan.baidu.com/s/1BaiduPeekDedupe01")
+        p115_no_pwd = make_resource("https://115cdn.com/s/p115peek00001")
+        assert pool.prefetch([q_no_pwd, ty_no_pwd, bd_no_pwd, p115_no_pwd], limit=10) == 4
+        await asyncio.sleep(0.05)
+
+        # 不校验提取码的网盘：即使后续预览帧补齐了提取码，peek 仍能命中
+        q_hit = pool.peek(make_resource("https://pan.quark.cn/s/qpeekdedupe01", "abcd"))
+        assert q_hit is not None and q_hit.status is Status.ALIVE
+
+        ty_hit = pool.peek(make_resource("https://cloud.189.cn/t/typeekdedupe1", "efgh"))
+        assert ty_hit is not None and ty_hit.status is Status.ALIVE and ty_hit.pwd_verified is False
+
+        bd_hit = pool.peek(make_resource("https://pan.baidu.com/s/1BaiduPeekDedupe01", "wxyz"))
+        assert bd_hit is not None and bd_hit.status is Status.NEED_PWD
+
+        # 校验提取码的 115：同 pwd 命中，不同 pwd 绝不误复用
+        p115_same = pool.peek(make_resource("https://115cdn.com/s/p115peek00001"))
+        assert p115_same is not None and p115_same.status is Status.NEED_PWD
+        assert pool.peek(make_resource("https://115cdn.com/s/p115peek00001", "p9f2")) is None
+    finally:
+        await pool.__aexit__()
+        cache.close()

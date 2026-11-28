@@ -295,9 +295,23 @@ def export_json(path: Path, outcome, resources: list[Resource]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value: object) -> str:
+    """防 CSV 公式注入（Excel/Sheets）：= + - @ 或前导制表符/回车统一加单引号前缀。"""
+    text = "" if value is None else str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
 def export_csv(path: Path, resources: list[Resource]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [res.to_row() for res in resources]
+    rows = [
+        {k: _csv_cell(v) for k, v in res.to_row().items()}
+        for res in resources
+    ]
     fieldnames = list(rows[0].keys()) if rows else list(CSV_FIELDS)
     with path.open("w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)

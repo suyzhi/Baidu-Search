@@ -51,22 +51,22 @@ def anchor_term(kw: str) -> str:
     return terms[0] if terms else ""
 
 
-# 纯中文主题词的保守复合词续接守卫：
-# 识别「沙丘鹤」「流浪地球仪」这类被粘在更长复合名词里的假命中，
-# 同时不误伤「沙丘2」「沙丘预言」「三体全集」「三体电视剧」「龙珠完全版」等合法续接。
+# 纯中文主题词的高精度假复合词后缀黑名单：
+# 仅拦截紧贴在主题词末尾、把作品名/概念变成另一具体物理对象/生物/病症的单字名词后缀
+# （如「沙丘鹤」「流浪地球仪」），绝不使用白名单误杀合法中文标题续接
+# （如「黑神话悟空」「金庸作品全集」「文献管理工具」「黑暗骑士崛起」「深度学习必修课」）。
 _PURE_CJK_TERM_RE = re.compile(r"[\u3400-\u9fff]{2,}")
-_CJK_SAFE_FOLLOW = frozenset(
-    # 版本 / 分集 / 载体 / 类型
-    "全第版集部季片剧影曲歌书图漫动番广有"
-    # 网盘 / 分享 / 下载
-    "网盘云链夸百阿迅天移磁资合整打下免分"
-    # 画质 / 音质 / 字幕 / 剪辑 / 典藏
-    "高超蓝原杜无母中简繁国粤双内未加导修完更珍典精纪特限"
-    # 软件 / 教程 / 资料 / 学科
-    "破激注绿便安汉正官专旗手电零入初进基自系教课视音频软插素模预论文件题笔讲答考习解设"
-    "实算指宝经秘攻心框开项案面刷复冲押真英日韩美港台欧配主演唱现套礼周壁头表脚工助生播读翻转压"
-    # 连接词 / 衍生 / 续作
-    "之的与和及或篇传记录外前后续新大小老重终总"
+_CJK_FALSE_COMPOUND_SUFFIX = frozenset(
+    # 生物物种后缀（鸟类 / 爬行两栖 / 水产 / 节肢，避开龙虎马猫鱼鸟虫象等高频通用字）
+    "鹤鹭鹳鸥隼鹞鸢鹈鹕鸬鹚鹦鹉鸵鹂莺鹃鹊"
+    "鳄蜥蜴蟒蟾蜍蝾螈鲵鲤鲫鲈鳗鳝鳜鳕鲑鳟鲟鲶鲳鲅鲭鱿蛤蛎蚌蛏"
+    "蝎蜈蚣螳螂蝗蝉蚊蝇蚤虱蛾蚕蛆蚓蛭"
+    # 仪器 / 物理装置后缀（避开器/机/计/表/镜/灯/箱等高频词素）
+    "仪阀泵栓"
+    # 植物 / 菌藻类后缀（避开树/木/花/草/果/菌及常见人名用字）
+    "藻苔藓蕨蕈"
+    # 病理后缀（避开病/毒/炎/症等常见作品名或正常续接字）
+    "癌瘤疹癣疮痘痔疝疽痈瘘痫疟"
 )
 # 标题中的季数表达：第二季 / 第2季 / 第02季 / S02 / S2 / S02E01
 _TITLE_SEASON_RE = re.compile(
@@ -92,12 +92,17 @@ def _local_term_pattern(term: str) -> re.Pattern[str]:
     return re.compile(re.escape(term))
 
 
-def _is_cjk(ch: str) -> bool:
-    return "\u3400" <= ch <= "\u9fff"
+def _allow_follow_for(term: str, terms: tuple[str, ...] | list[str]) -> frozenset[str]:
+    return frozenset(t[0] for t in terms if t and t != term)
 
 
-def _subject_present(title: str, term: str) -> bool:
-    """主题词匹配：对纯中文主题词增加保守的复合词续接检查。"""
+def _subject_present(
+    title: str,
+    term: str,
+    *,
+    allow_follow: frozenset[str] = frozenset(),
+) -> bool:
+    """主题词匹配：纯中文主题词仅在紧接假复合词后缀（如「沙丘鹤」「流浪地球仪」）时拒判。"""
     norm_term = normalize_text(term)
     if not norm_term:
         return False
@@ -111,7 +116,9 @@ def _subject_present(title: str, term: str) -> bool:
         if end >= len(norm_title):
             return True
         nxt = norm_title[end]
-        if not _is_cjk(nxt) or nxt in _CJK_SAFE_FOLLOW:
+        if nxt not in _CJK_FALSE_COMPOUND_SUFFIX or nxt in allow_follow:
+            return True
+        if nxt == "仪" and norm_title[end : end + 2] == "仪式":
             return True
     return False
 
@@ -168,7 +175,7 @@ def _term_match_detail(title: str, terms: list[str]) -> tuple[int, bool]:
                 missing_sequel_or_season = True
             continue
         if term not in MODIFIERS and _PURE_CJK_TERM_RE.fullmatch(term):
-            if _subject_present(title, term):
+            if _subject_present(title, term, allow_follow=_allow_follow_for(term, terms)):
                 matched += 1
         elif term_present(title, term):
             matched += 1
@@ -191,8 +198,14 @@ def _title_relevance(title: str, kw: str) -> float:
     matched, missing_sequel_or_season = _term_match_detail(title, terms)
     # 多个具体主题共同定义意图。最高 IDF 只能用来检索，不能用一个
     # learning 代替 machine learning，也不能用“合成器”代替 Serum。
-    subject_present = (all(_subject_present(title, t) for t in info.required)
-                       if info.required else bool(matched))
+    subject_present = (
+        all(
+            _subject_present(title, t, allow_follow=_allow_follow_for(t, terms))
+            for t in info.required
+        )
+        if info.required
+        else bool(matched)
+    )
     if matched == len(terms):
         return 1.0 if title.startswith(terms[0]) else 0.95
     if not subject_present:
@@ -235,8 +248,15 @@ def confidently_irrelevant(res: Resource, kw: str) -> bool:
         return False
     queries = _queries(res, kw)
     for q in queries:
-        required = query_info(q).required
-        if not required or any(all(_subject_present(t, term) for term in required) for t in informative):
+        qinfo = query_info(q)
+        required = qinfo.required
+        if not required or any(
+            all(
+                _subject_present(t, term, allow_follow=_allow_follow_for(term, qinfo.terms))
+                for term in required
+            )
+            for t in informative
+        ):
             return False
     # 中文名称可能对应尚未配置的英文译名；只能标成低相关，不能判定无关。
     if any(re.search(r"[\u3400-\u9fff]", t) for t in query_info(kw).required):

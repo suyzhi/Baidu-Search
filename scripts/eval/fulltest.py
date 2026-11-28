@@ -3,10 +3,12 @@
 用法：
     .venv/bin/python scripts/eval/fulltest.py --tag baseline              # 全源
     .venv/bin/python scripts/eval/fulltest.py --tag baseline --offline    # 只打本地 TG 索引（秒级）
+    .venv/bin/python scripts/eval/fulltest.py --offline --no-save         # 只读评测，不写报告文件
+    .venv/bin/python scripts/eval/fulltest.py --offline --output /tmp/r.json
     .venv/bin/python scripts/eval/fulltest.py --tag baseline -c 5 --limit 40
 
 产出：
-    .cache/fulltest_<tag>.json     每条查询的完整指标
+    .cache/fulltest_<tag>.json     每条查询的完整指标（可用 --output 重定向或 --no-save 跳过）
     控制台摘要 + 问题清单（最差查询）
 
 判据（与搜索词"相关性"直接对应）：
@@ -249,16 +251,23 @@ def main() -> None:
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--query-timeout", type=float, default=90.0)
     ap.add_argument("--gate", action="store_true", help="按可靠性门槛返回退出码（CI 门槛用）")
+    ap.add_argument("--output", default=None, help="指定报告 JSON 输出路径（不写入 .cache/）")
+    ap.add_argument("--no-save", action="store_true", help="仅输出控制台摘要，不写入报告文件")
     args = ap.parse_args()
 
     results = asyncio.run(run(args))
     summary = report(results, args.top)
-    CACHE.mkdir(exist_ok=True)
-    out = CACHE / f"fulltest_{args.tag}.json"
-    out.write_text(json.dumps(
-        {"args": vars(args), "summary": summary, "results": results},
-        ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"\n[fulltest] 报告 → {out}")
+    if not args.no_save:
+        if args.output:
+            out = Path(args.output)
+            out.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            CACHE.mkdir(exist_ok=True)
+            out = CACHE / f"fulltest_{args.tag}.json"
+        out.write_text(json.dumps(
+            {"args": vars(args), "summary": summary, "results": results},
+            ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"\n[fulltest] 报告 → {out}")
     if args.gate and not summary["gate"]:
         raise SystemExit(1)
 

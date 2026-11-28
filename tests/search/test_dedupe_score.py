@@ -354,22 +354,39 @@ def test_cjk_compound_continuation_guard():
     # 粘连复合词假命中应被压低并判无关
     crane = _make("1AAA", Status.ALIVE, title="沙丘鹤 自然纪录片")
     globe = _make("1BBB", Status.ALIVE, title="流浪地球仪 安装教程")
+    globe_4k = _make("1BBC", Status.ALIVE, title="流浪地球仪 4K 安装指南")
     assert _relevance(crane, "沙丘 4K HDR") < 0.45
     assert confidently_irrelevant(crane, "沙丘 4K HDR") is True
     assert _relevance(globe, "流浪地球 2") < 0.45
     assert confidently_irrelevant(globe, "流浪地球 2") is True
+    assert _relevance(globe_4k, "流浪地球 2 4K HDR") < 0.45
+    assert confidently_irrelevant(globe_4k, "流浪地球 2 4K HDR") is True
 
-    # 合法续接（数字/安全后缀）不得误伤
-    for title, kw in [
-        ("沙丘2 4K HDR", "沙丘 4K HDR"),
-        ("沙丘预言 全集", "沙丘"),
-        ("三体全集 4K", "三体"),
-        ("三体电视剧 全30集", "三体"),
-        ("龙珠完全版漫画", "龙珠"),
+    # 合法续接（数字/通用后缀/无空格中文作品续接）不得误伤
+    for title, kw, min_rel in [
+        ("沙丘2 4K HDR", "沙丘 4K HDR", 0.85),
+        ("沙丘预言 全集", "沙丘", 0.85),
+        ("三体全集 4K", "三体", 0.85),
+        ("三体电视剧 全30集", "三体", 0.85),
+        ("龙珠完全版漫画", "龙珠", 0.85),
+        ("《黑神话悟空》V1.0.21.23831 PC豪华版", "黑神话 悟空", 0.95),
+        ("金庸作品全集（新修版）（全36册）", "金庸 全集 电子书", 0.80),
+        ("古龙作品全集（精装72册）.epub", "古龙 全集", 0.95),
+        ("文献管理工具 Zotero 实用指南", "文献 管理 工具", 0.95),
+        ("《文献检索与管理实用教程》工具包", "文献 管理 工具", 0.95),
+        ("蝙蝠侠：黑暗骑士崛起 The Dark Knight Rises (2012)", "蝙蝠侠 黑暗骑士 三部曲", 0.80),
+        ("《深度学习必修课》视频教程", "深度学习 课程", 0.70),
+        ("《2026考研英语词汇》红宝书", "考研英语 网课", 0.70),
+        ("《英语30天英语口语训练营》", "英语口语 网课", 0.70),
+        ("《刘慈欣三体全集》epub", "刘慈欣 全集 epub", 0.95),
+        ("自然语言处理领域顶会论文合集", "自然语言处理 论文", 0.95),
+        ("计算机视觉领域经典论文合集", "计算机视觉 论文", 0.95),
+        # 当查询本身包含以该后缀开头的词时（如「汽车 仪表」），粘连写法同样不应误杀
+        ("汽车仪表盘故障维修手册", "汽车 仪表", 0.95),
     ]:
         res = _make("1CCC", Status.ALIVE, title=title)
-        assert confidently_irrelevant(res, kw) is False
-        assert _relevance(res, kw) >= 0.85
+        assert confidently_irrelevant(res, kw) is False, f"误杀: {kw!r} -> {title!r}"
+        assert _relevance(res, kw) >= min_rel, f"相关度偏低: {kw!r} -> {title!r} ({_relevance(res, kw)})"
 
 
 def test_canonical_work_key_strips_tg_noise_and_normalizes_quality_season():

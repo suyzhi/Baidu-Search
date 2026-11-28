@@ -253,11 +253,21 @@ async def test_prefetch_results_reused_and_counted_in_budget(tmp_path):
 
 
 async def test_prefetch_key_includes_password(tmp_path):
-    pool = await _pool(tmp_path, lambda r: httpx.Response(200, json={"status": 200, "code": 0}))
+    def handler(request):
+        if "115.com" in str(request.url):
+            return httpx.Response(200, json={"state": False, "errno": 4100012})
+        return httpx.Response(200, json={"status": 200, "code": 0})
+
+    p115_no_pwd = build_resources([RawHit(source="t", kind="t", url="https://115cdn.com/s/swwfcbh3wrb", title="沙丘")])[0]
+    p115_with_pwd = build_resources([RawHit(source="t", kind="t", url="https://115cdn.com/s/swwfcbh3wrb", pwd="abcd", title="沙丘")])[0]
+
+    pool = await _pool(tmp_path, handler)
     try:
-        pool.prefetch([_quark(1)], limit=0)
+        pool.prefetch([_quark(1), p115_no_pwd], limit=0)
         await asyncio.sleep(0.05)
-        assert pool.peek(_quark(1, pwd="abcd")) is None   # 带码的是另一次校验
+        # 校验提取码的网盘（115）仍按 (key, pwd) 隔离；不校验提取码的夸克按 key 复用
+        assert pool.peek(p115_with_pwd) is None
+        assert pool.peek(_quark(1, pwd="abcd")).status is Status.ALIVE
     finally:
         await pool.__aexit__()
 
