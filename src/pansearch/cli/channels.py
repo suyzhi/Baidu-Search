@@ -7,6 +7,7 @@ from typing import Optional
 
 import httpx
 import typer
+from rich.markup import escape
 
 from ..index.harvest import (
     UA,
@@ -22,6 +23,8 @@ from .render import console
 
 channels_app = typer.Typer(help="TG 频道采收：从导航站找候选 → 价值校验 → 追加进清单")
 
+_VALID_SOURCES = ("tgnav", "file")
+
 
 @channels_app.command("harvest")
 def channels_harvest(
@@ -32,57 +35,76 @@ def channels_harvest(
     save: bool = typer.Option(True, "--save/--no-save"),
 ) -> None:
     """采收 TG 频道：只有最近一页真含网盘/磁力链接的才收。"""
+    source_norm = source.strip().lower()
+    if source_norm not in _VALID_SOURCES:
+        console.print(
+            f"[red]无效的 --source 参数：{escape(source)}（可选：{', '.join(_VALID_SOURCES)}）[/red]"
+        )
+        raise typer.Exit(1)
+
+    if source_norm == "file" and not cand_file:
+        console.print("[red]--source file 需要同时给 --file[/red]")
+        raise typer.Exit(1)
+
+    existing_channels = set(load_channels())
+
     async def _run() -> None:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            http2=True,
-            timeout=20,
-            headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
-        ) as client:
-            if source == "file":
-                if not cand_file:
-                    console.print("[red]--source file 需要同时给 --file[/red]")
-                    raise typer.Exit(1)
-                cands = load_candidate_file(cand_file)
-            else:
+        if source_norm == "file":
+            assert cand_file is not None
+            cands = load_candidate_file(cand_file)
+        else:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                http2=True,
+                timeout=20,
+                headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
+            ) as client:
                 by_v = await harvest_tgnav(client)
-                cands = [c for chans in by_v.values() for c in chans]
-                console.print(
-                    f"[dim]tgnav 采收 {len(cands)} 个候选："
-                    f"{ {k: len(v) for k, v in by_v.items()} }[/dim]"
-                )
-
-            console.print(f"[cyan]对 {len(cands)} 个候选做价值校验（并发 {concurrency}）…[/cyan]")
-
-            def show(hit) -> None:
-                console.print(f"  [green]✓[/green] {hit.channel:<32} 链接={hit.links:<4} {hit.vertical}")
-
-            result = await verify_many(
-                cands, concurrency=concurrency, min_links=min_links, on_hit=show
-            )
+            cands = [c for chans in by_v.values() for c in chans]
             console.print(
-                f"\n检查 [bold]{result.checked}[/bold] 个，收下 "
-                f"[bold green]{len(result.kept)}[/bold green] 个"
+                f"[dim]tgnav 采收 {len(cands)} 个候选："
+                f"{escape(str({k: len(v) for k, v in by_v.items()}))}[/dim]"
             )
-            console.print(f"按垂直领域：{result.by_vertical}")
-            if save and result.kept:
-                path = append_channels(result.kept)
-                console.print(
-                    f"[green]已追加到 {path}[/green]；接着跑 pansearch index crawl --pages 3 入库"
-                )
+
+        console.print(f"[cyan]对 {len(cands)} 个候选做价值校验（并发 {concurrency}）…[/cyan]")
+
+        def show(hit) -> None:
+            console.print(
+                f"  [green]✓[/green] {escape(f'{hit.channel:<32}')} "
+                f"链接={hit.links:<4} {escape(hit.vertical)}"
+            )
+
+        result = await verify_many(
+            cands,
+            concurrency=concurrency,
+            min_links=min_links,
+            skip=existing_channels,
+            on_hit=show,
+        )
+        console.print(
+            f"\n检查 [bold]{result.checked}[/bold] 个，收下 "
+            f"[bold green]{len(result.kept)}[/bold green] 个"
+        )
+        console.print(f"按垂直领域：{escape(str(result.by_vertical))}")
+        if save and result.kept:
+            path = append_channels(result.kept)
+            console.print(
+                f"[green]已追加到 {escape(str(path))}[/green]；接着跑 pansearch index crawl --pages 3 入库"
+            )
 
     asyncio.run(_run())
 
 
 @channels_app.command("stats")
 def channels_stats() -> None:
-    """频道清单与索引的概况。"""
+    """频道清单与索引的概况（只读模式）。"""
     channels = load_channels()
-    index = TgIndex()
     try:
-        info = index.stats()
-    finally:
-        index.close()
+        with TgIndex(read_only=True) as index:
+            info = index.stats(fast=True)
+    except FileNotFoundError:
+        info = {"messages": 0, "messages_with_links": 0, "channels_indexed": 0}
+
     console.print(
         f"频道清单 [bold]{len(channels)}[/bold] 个 ｜ "
         f"已索引消息 [bold]{info['messages']}[/bold] 条"
@@ -93,3 +115,6 @@ def channels_stats() -> None:
         f"[dim]垂直领域标签共 {len(VERTICAL_KEYWORDS)} 种；"
         f"用 pansearch sites coverage 看逐领域的覆盖情况[/dim]"
     )
+
+
+__all__ = ["channels_app"]

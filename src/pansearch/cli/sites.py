@@ -10,19 +10,29 @@ from typing import Optional
 import httpx
 import typer
 from rich import box
+from rich.markup import escape
 from rich.table import Table
 
-from ..adapters.apisources import _load_apis
+from ..adapters.apisources import load_apis
 from ..adapters.sitesearch import SiteSearchAdapter
 from ..catalog.health import SiteHealth
 from ..catalog.probe import UA, probe_domain, probe_many
-from ..catalog.store import SiteEntry, load_catalog, save_catalog
+from ..catalog.store import SiteEntry, derive_site_name, load_catalog, save_catalog
 from ..index.parser import DEFAULT_CHANNELS_FILE, load_channels
 from ..index.store import TgIndex
 from ..parsing.routing import VERTICAL_KEYWORDS, classify
-from .render import console
+from .render import console, truncate
 
 sites_app = typer.Typer(help="资源站目录：探测 / 列表 / 健康度 / 垂直路由")
+
+
+def _merge_verticals(prev: SiteEntry | None, incoming: list[str]) -> list[str]:
+    merged: list[str] = []
+    for v in [*(prev.verticals if prev else []), *incoming]:
+        clean = str(v or "").strip()
+        if clean and clean not in merged:
+            merged.append(clean)
+    return merged or ["general"]
 
 
 @sites_app.command("list")
@@ -42,9 +52,9 @@ def sites_list(
     table.add_column("已验证")
     for entry in sorted(rows, key=lambda x: (x.verticals[:1], x.host)):
         table.add_row(
-            entry.name,
-            ",".join(entry.verticals) or "-",
-            entry.search or "-",
+            escape(entry.name),
+            escape(",".join(entry.verticals) or "-"),
+            escape(entry.search or "-"),
             "✓" if entry.verified else "✗",
         )
     console.print(table)
@@ -68,11 +78,11 @@ def sites_probe(
     def show(r) -> None:
         if r.ok:
             console.print(
-                f"  [green]✓[/green] {r.domain:<26} {r.template:<46} "
+                f"  [green]✓[/green] {escape(f'{r.domain:<26}')} {escape(f'{r.template:<46}')} "
                 f"真={r.real_hits} 噪={r.noise_hits}"
             )
         else:
-            console.print(f"  [dim]✗ {r.domain:<26} {r.error}[/dim]")
+            console.print(f"  [dim]✗ {escape(f'{r.domain:<26}')} {escape(str(r.error or ''))}[/dim]")
 
     results = asyncio.run(probe_many(domains, concurrency=concurrency, on_result=show))
     good = [r for r in results if r.ok]
@@ -80,18 +90,18 @@ def sites_probe(
     if save and good:
         existing = {e.host: e for e in load_catalog()}
         for r in good:
+            prev = existing.get(r.domain)
             existing[r.domain] = SiteEntry(
-                name=r.domain.split(".")[-2] if r.domain.count(".") >= 1 else r.domain,
+                name=(prev.name if prev and prev.name else derive_site_name(r.domain)),
                 domain=r.domain,
                 search=r.search,
-                result_re=r.result_re
-                or (existing.get(r.domain).result_re if existing.get(r.domain) else ""),
-                verticals=[vertical],
+                result_re=r.result_re or (prev.result_re if prev else ""),
+                verticals=_merge_verticals(prev, [vertical]),
                 verified=True,
                 note=f"probe {r.template} yield={r.link_yield}",
             )
         path = save_catalog(list(existing.values()))
-        console.print(f"[green]已写入 {path}[/green]（{len(good)} 个可用）")
+        console.print(f"[green]已写入 {escape(str(path))}[/green]（{len(good)} 个可用）")
     elif save:
         console.print("[yellow]没有探到可用模板，目录未改动。[/yellow]")
 
@@ -110,7 +120,7 @@ def sites_probe_all(
     """批量探测候选域名并**合并**进目录。"""
     path = Path(cand_file)
     if not path.exists():
-        console.print(f"[red]候选清单不存在：{path}[/red]")
+        console.print(f"[red]候选清单不存在：{escape(str(path))}[/red]")
         raise typer.Exit(1)
 
     cands: list[tuple[str, list[str]]] = []
@@ -146,24 +156,29 @@ def sites_probe_all(
                     done += 1
                     if result.ok and result.result_re and result.link_yield > 0:
                         ok += 1
+                        prev = existing.get(result.domain)
                         existing[result.domain] = SiteEntry(
-                            name=result.domain.split(".")[-2],
+                            name=(
+                                prev.name
+                                if prev and prev.name
+                                else derive_site_name(result.domain)
+                            ),
                             domain=result.domain,
                             search=result.search,
                             result_re=result.result_re,
-                            verticals=verticals,
+                            verticals=_merge_verticals(prev, verticals),
                             verified=True,
                             note=f"probe {result.template} yield={result.link_yield}",
                         )
                         console.print(
                             f"[{done:>3}/{len(cands)}] [green]OK[/green] "
-                            f"{result.domain:<28} y={result.link_yield:<4} "
-                            f"{result.template:<40} {result.result_re[:44]}"
+                            f"{escape(f'{result.domain:<28}')} y={result.link_yield:<4} "
+                            f"{escape(f'{result.template:<40}')} {escape(result.result_re[:44])}"
                         )
                     else:
                         console.print(
-                            f"[{done:>3}/{len(cands)}] [dim]--  {domain:<28} "
-                            f"{result.error or 'yield=0'}[/dim]"
+                            f"[{done:>3}/{len(cands)}] [dim]--  {escape(f'{domain:<28}')} "
+                            f"{escape(str(result.error or 'yield=0'))}[/dim]"
                         )
 
             await asyncio.gather(*(one(d, v) for d, v in cands))
@@ -174,7 +189,7 @@ def sites_probe_all(
             f"\n本轮通过 [bold green]{ok}[/bold green]/{len(cands)}"
             f"；目录 [bold]{len(kept)}[/bold] 个站（原有 {known} 个保留）"
         )
-        console.print(f"[green]已写入 {saved}[/green]")
+        console.print(f"[green]已写入 {escape(str(saved))}[/green]")
 
     asyncio.run(_run())
 
@@ -184,17 +199,13 @@ def sites_health(
     reset: bool = typer.Option(False, "--reset", help="清空健康度记录"),
 ) -> None:
     """查看/重置站点健康度（连续失败的站会被自动跳过）。"""
-    health = SiteHealth()
-    try:
+    with SiteHealth() as health:
         if reset:
-            health.conn.execute("DELETE FROM site_health")
-            health.conn.commit()
-            console.print("[green]已清空[/green]")
+            removed = health.clear()
+            console.print(f"[green]已清空 {removed} 条站点健康度记录[/green]")
             return
         rows = health.stats()
         disabled = health.disabled()
-    finally:
-        health.close()
 
     if not rows:
         console.print("[dim]还没有记录（跑几次搜索就有了）[/dim]")
@@ -205,13 +216,15 @@ def sites_health(
     table.add_column("累计命中", justify="right")
     table.add_column("连续失败", justify="right")
     table.add_column("状态")
+    table.add_column("最近错误")
     for domain, attempts, hits, ok_runs, fails, last_hits, last_error in rows:
         table.add_row(
-            domain,
+            escape(str(domain)),
             str(attempts),
             str(hits),
             str(fails),
             "[red]已跳过[/red]" if domain in disabled else "[green]正常[/green]",
+            escape(truncate(str(last_error), 60)) if last_error else "-",
         )
     console.print(table)
 
@@ -223,8 +236,8 @@ def sites_route(
     """预览一次查询的垂直路由结果（不实际发请求）。"""
     verticals = classify(keyword)
     console.print(
-        f"查询 [bold]{keyword}[/bold] -> 垂直领域 "
-        f"[cyan]{', '.join(verticals) or '(无特征词，只用通用站)'}[/cyan]"
+        f"查询 [bold]{escape(keyword)}[/bold] -> 垂直领域 "
+        f"[cyan]{escape(', '.join(verticals) or '(无特征词，只用通用站)')}[/cyan]"
     )
     adapter = SiteSearchAdapter({"health_tracking": False})
     sites = adapter.select_sites(keyword)
@@ -232,7 +245,8 @@ def sites_route(
         console.print("[yellow]没有匹配的站点[/yellow]")
         return
     for entry in sites:
-        console.print(f"  {entry.name:<18} [{','.join(entry.verticals) or '-'}] {entry.search}")
+        v_str = ",".join(entry.verticals) or "-"
+        console.print(f"  {escape(f'{entry.name:<18}')} {escape(f'[{v_str}]')} {escape(entry.search)}")
 
 
 @sites_app.command("coverage")
@@ -262,14 +276,15 @@ def sites_coverage() -> None:
         if text and not text.startswith("#") and current:
             tagged[current] = tagged.get(current, 0) + 1
 
-    index = TgIndex()
+    total_msgs = 0
     try:
-        total_msgs = index.stats()["messages"]
-    finally:
-        index.close()
+        with TgIndex(read_only=True) as index:
+            total_msgs = index.stats(fast=True)["messages"]
+    except FileNotFoundError:
+        total_msgs = 0
 
     apis_by_v: dict[str, int] = {}
-    for api in _load_apis():
+    for api in load_apis():
         for v in str(api.get("vertical") or "").split(","):
             v = v.strip()
             if v:
@@ -292,7 +307,7 @@ def sites_coverage() -> None:
             else ("[yellow]偏薄[/yellow]" if kinds == 1 else "[red]缺[/red]")
         )
         table.add_row(
-            v,
+            escape(v),
             str(n_sites) if n_sites else "-",
             str(n_api) if n_api else "-",
             str(n_ch) if n_ch else "-",
@@ -304,3 +319,6 @@ def sites_coverage() -> None:
         f"TG 频道 {len(load_channels())} 个 ｜ 索引 {total_msgs} 条消息[/dim]"
     )
     console.print("[dim]注：TG 频道只有采收来的那部分带垂直标注，其余按影视/通用计。[/dim]")
+
+
+__all__ = ["sites_app"]

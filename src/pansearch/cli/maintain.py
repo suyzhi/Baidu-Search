@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import typer
+from rich.markup import escape
 
 from ..ops.maintain import run_maintenance
 from .render import console
@@ -49,7 +50,8 @@ def register(app: typer.Typer) -> None:
 
         if report.skipped:
             console.print(
-                f"[yellow]跳过本轮维护：{report.skipped}[/yellow]  [dim]（--force 可强制执行）[/dim]"
+                f"[yellow]跳过本轮维护：{escape(str(report.skipped))}[/yellow]  "
+                "[dim]（--force 可强制执行）[/dim]"
             )
         else:
             idx = report.index or {}
@@ -75,14 +77,17 @@ def register(app: typer.Typer) -> None:
                 f"总耗时 {report.elapsed:.1f}s[/dim]"
             )
         for err in report.errors:
-            console.print(f"[red]⚠ {err}[/red]")
+            console.print(f"[red]⚠ {escape(str(err))}[/red]")
 
         if json_out is not None:
             json_out.parent.mkdir(parents=True, exist_ok=True)
             json_out.write_text(
                 json.dumps(asdict(report), ensure_ascii=False, indent=1), encoding="utf-8"
             )
-            console.print(f"[dim]报告已写入 {json_out}[/dim]")
+            console.print(f"[dim]报告已写入 {escape(str(json_out))}[/dim]")
 
         if report.skipped:
             raise typer.Exit(0)
+
+
+__all__ = ["register"]

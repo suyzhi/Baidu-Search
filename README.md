@@ -6,7 +6,7 @@
 
 ### 2026-09-30：索引保鲜 + 永久死链 + 翻到哪验到哪 + 同作品先出一条
 
-- **索引停在 9 月初的问题**：每小时的定时任务只做"向历史深挖"，9 月 27 日 433 个频道全部挖到底后，新消息就再也进不来。链接最多的几个频道，库里最新一条停在 09-03～09-13。现在 `scripts/deepen-index.sh` 每轮先**抓最新**：每个频道翻到上次已有的位置就停，已追平的频道只花 1 次请求。每频道最多翻 50 页，没追平的部分记成**缺口**（`gap_hi/gap_lo`），下一轮先补缺口，再抓最新，中间不会漏一段。之后才深挖，最后做死链巡检。
+- **索引停在 9 月初的问题**：每小时的定时任务只做"向历史深挖"，9 月 27 日 433 个频道全部挖到底后，新消息就再也进不来。链接最多的几个频道，库里最新一条停在 09-03～09-13。现在 `scripts/ops/deepen-index.sh` 每轮先**抓最新**：每个频道翻到上次已有的位置就停，已追平的频道只花 1 次请求。每频道最多翻 50 页，没追平的部分记成**缺口**（`gap_hi/gap_lo`），下一轮先补缺口，再抓最新，中间不会漏一段。之后才深挖，最后做死链巡检。
 - **定时任务空转**：频道清单里有 9 对只差大小写的重复频道（`Quark_Movies` / `quark_movies`）。频道名归并时，浅的游标整行覆盖了深的游标，每轮都从最新页重翻 100 页：每小时 3600 多次请求，索引只多几条。现在清单按小写去重，归并时两行游标取并集。最新页连续 3 轮为空的频道（已失效或关了网页预览）先暂停，每天重试一次。
 - **计数不准**：`upsert` 把原样覆盖的消息也算成"新增"（日志每轮显示"新增 2.4 万条"，实际只多几条）。内容没变的消息现在直接跳过，不再删了重建 FTS 倒排；频道计数改为增量更新，不再每轮全量扫大频道的正文。
 - **永久死链**：联网验活明确返回"失效 / 不存在"的链接，写进 `dead_links` 表，不随缓存过期；超时、风控、未知都不算。只看存活时，这些链接在打分和验活之前就被剔掉，不再占验活预算。升级时会从验活缓存回填已有的死链（本机 2199 条）。`pansearch index dead` 查看，`--clear` / `--key` 撤销。消息本身不删。
@@ -18,7 +18,7 @@
 
 TG 索引从 62.8 万条长到 **473 万条 / 10 GB** 后，下面那张 09-13 的耗时表已经不成立：同一批查询实测回到了秒级，个别查询要 45~75 秒。这一轮针对的就是这个。
 
-- **TG 检索分层召回**（`tgindex._search_fts`）：先要求全部查询词都出现，不够再只要求全部主题词出现，最后才对多主题词做 OR 补足。每层都直接由倒排索引给出，不再"OR 召回 4×limit 条再回 Python 逐条归一化复核"。
+- **TG 检索分层召回**（`index/search.py`）：先要求全部查询词都出现，不够再只要求全部主题词出现，最后才对多主题词做 OR 补足。每层都直接由倒排索引给出，不再"OR 召回 4×limit 条再回 Python 逐条归一化复核"。
 - **大候选集不做全量 bm25**：FTS5 的 `ORDER BY rank` 要给**每个**命中打分。候选超过 2 万条时改按 rowid 取、同层按时间排。纯中文多字词的 bigram 短语已与 `term_present` 等价，不再复核；英文/符号词先做子串预筛再复核，整次复核封顶 1.5 秒。
 - **不再回退全表 LIKE**：单个拉丁字母（`C#` → `c`）直接走 FTS。含孤立汉字的词（「全DLC」「哆啦A梦」）拆成 token 分别 AND，再逐条复核。
 - **边抓边验**：结果一到，就把最高一档相关的链接送去验活（最多占预算的 75%），不再等最慢的源抓完。流式预览里能提前看到「有效」，已确认的死链不再出现。收尾时直接复用这些结果，并计入同一个预算。
@@ -119,26 +119,60 @@ PANSEARCH_LOG_LEVEL=DEBUG .venv/bin/pansearch web   # 服务端日志走 stderr�
 ```bash
 # 搜索（默认只显示存活链接，已自动剔除失效）
 pansearch search "三体"
-pansearch search "三体" --type baidu,quark      # 限定网盘类型
+pansearch search "三体" --type baidu,quark      # 限定网盘类型（支持 百度/夸克/阿里 等别名）
+pansearch search "三体 -解说 pan:quark fmt:4k after:2025-01"   # 内联查询操作符
 pansearch search "三体" --strict                # 严格模式：连无法验活的网盘也剔除
 pansearch search "三体" --all                   # 包含已失效链接
+pansearch search "三体" --sfw                   # 过滤成人来源
 pansearch search "三体" --no-verify             # 跳过验活（快很多）
 pansearch search "三体" --no-relax              # 不自动补搜（只要精确匹配时用）
-pansearch search "三体" --json out.json --csv out.csv
+pansearch search "三体" -n 0                    # 显示全部结果（默认 30）
+pansearch search "三体" --json out.json --csv out.csv --md out.md
+pansearch search "三体" --json - | jq '.results | length'      # 纯净 JSON 输出到 stdout
+pansearch search "三体" --copy 1                # 复制第 1 条结果的链接与提取码到剪贴板
 pansearch search "三体" --origins               # 打印来源页面
 
-pansearch index crawl --pages 30 --deepen       # 加深 TG 索引（长期资产）
-pansearch index stats                           # 索引覆盖情况
-pansearch index compact --vacuum                # 可选：清空无链接消息正文并回收磁盘（会失去频道反查来源）
-pansearch verify "https://pan.quark.cn/s/xxx"   # 校验单条（支持 5 种网盘）
+# 链接校验（支持单条与批量；退出码：0=全活 / 3=含死链 / 2=不支持或未知 / 1=无法识别）
+pansearch verify "https://pan.quark.cn/s/xxx"
 pansearch verify "https://115.com/s/xxx" -p 提取码
+pansearch verify "https://pan.baidu.com/s/1aaa" "https://pan.quark.cn/s/bbb" --json
+pansearch verify --file links.txt               # 逐行批量校验（传 - 从 stdin 读取）
+
+# 系统只读诊断（离线 <200ms；退出码：0=正常 / 2=告警 / 1=失败）
+pansearch doctor                                # 检查数据库 WAL/FTS、配置、定时任务与资产健康
+pansearch doctor --live --json                  # 额外探测本地 PanSou/SearXNG 与 t.me/s/ 连通性
+pansearch doctor --integrity                    # 对 SQLite 运行 PRAGMA quick_check
+
+# 索引 / 资源站 / 频道 / 统计
+pansearch index crawl --pages 30 --deepen       # 加深 TG 索引（长期资产）
+pansearch index stats --fast --summary          # 毫秒级只读概览（带库体积）
+pansearch index sweep                           # 热门词死链巡检
+pansearch index dead                            # 查看永久死链（--clear --yes 清空）
+pansearch index compact --vacuum --yes          # 清空无链接消息正文并回收磁盘（需确认）
+pansearch sites list && pansearch sites health  # 资源站目录与健康度（含最近错误）
+pansearch sites coverage                        # 各垂直领域覆盖度（资源站 + API + TG）
+pansearch channels stats                        # TG 频道清单与索引概况
 pansearch sources                               # 列出启用的数据源
-pansearch stats                                 # 本地缓存统计
+pansearch stats                                 # 本地缓存与最近搜索统计
 
 # 定时维护：加深索引 + 复验过期链接（见下节）
 pansearch maintain --json .cache/maintain-report.json
 pansearch maintain --force --no-index --verify-limit 400   # 只做复验
 ```
+
+### 内联查询操作符与 Web 效率工具
+
+- **内联查询操作符**（CLI 与 Web 共用）：
+  - `-词` / `-"短语"`：排除含指定词/短语的结果（词中连字符如 `sci-hub` / `hi-res` 不受影响）
+  - `"精确短语"`：多词连续短语强匹配
+  - `pan:baidu,quark` / `-pan:magnet`：按网盘类型包含或排除（支持中英文与常见简写）
+  - `fmt:4k` / `ext:epub`：按格式、画质或文件扩展名过滤
+  - `after:YYYY[-MM[-DD]]`：仅保留指定日期之后分享的资源
+- **Web 端效率工具**（`pansearch web`）：
+  - **结果工具栏**：关键词高亮、完整标题/多来源/验活详情展开与单卡重验、结果内二次过滤与多维排序
+  - **批量操作与导出**：支持多选批量复制（链接 + 提取码）及一键导出 CSV / JSON / Markdown
+  - **搜索历史与收藏夹**：首页展示最近搜索与常搜词（支持删除），支持本地收藏卡片与一键批量复验
+  - **后端就绪状态胶囊**：顶栏实时展示本地索引规模与 PanSou / SearXNG 就绪状态（`/api/status`）
 
 ### 让它自己"越用越全"：定时维护
 
@@ -160,7 +194,7 @@ pansearch maintain --force --no-index --verify-limit 400   # 只做复验
 | 复验过期链接 | 候选 400 → **存活 366 / 失效 11**（23.8s）|
 | 缓存状态 | 过期条目 9348 → 8971（每轮把最久没验的 400 条推平）|
 
-设计上的几个关键点（都在 `src/pansearch/maintain.py` 里）：
+设计上的几个关键点（都在 `src/pansearch/ops/maintain.py` 里）：
 - **运行锁**：两个定时任务重叠时后到的直接跳过；锁超过 3 小时视为陈旧可接管 ——
   否则一次 `kill -9` 就能让定时任务永久停摆。
 - **最小间隔**：距上次维护不足 N 小时直接跳过（launchd 用 `StartInterval` + `--min-interval` 双保险）。
@@ -297,7 +331,7 @@ Web UI 上对应「只看存活」和「严格剔除」两个开关。摘要里�
 | **自建实例** | **374** | **28** | 冷启动 8~30s / **热缓存 0.17s** |
 
 ```bash
-./scripts/start-pansou.sh     # 一键：起 colima + 拉镜像 + 跑容器
+./scripts/docker/start-pansou.sh     # 一键：起 colima + 拉镜像 + 跑容器
 ```
 
 **杠杆 B：TG 频道索引（召回主力）**
@@ -402,7 +436,7 @@ Discuz、DedeCMS、帝国 CMS…），并**自动推导详情页正则**，直�
 只打相关领域的站 + 通用站；认不出领域就只打通用站（不乱打）。
 **健康度**则负责自动淘汰：连续失败 6 次的站会被跳过，不用手工维护清单。
 
-### 8️⃣ 中文俗称搜不到英文资源
+### 9️⃣ 中文俗称搜不到英文资源
 
 中文用户搜「大气合成器」「血清」「康泰克」，资源站里只有 Omnisphere / Serum / Kontakt。
 `config/aliases.yaml` 做等价替换，**不降权**（它不是"放宽"，是同一个东西），
@@ -411,7 +445,7 @@ Discuz、DedeCMS、帝国 CMS…），并**自动推导详情页正则**，直�
 
 > 只收录有把握的别名。错的别名会把不相关结果拉进来，比没有更糟。
 
-### 7️⃣ 速度：给每个源自己的截止时间
+### 🔟 速度：给每个源自己的截止时间
 
 各源耗时差了两个数量级，等最慢的就等于把搜索时长交给它：
 
@@ -466,7 +500,7 @@ Discuz、DedeCMS、帝国 CMS…），并**自动推导详情页正则**，直�
 
 | 适配器 | 可检索后端 | 数量 | 怎么来的（每一条都有实测依据） |
 |---|---|---|---|
-| `pansou` | 网盘聚合插件 | **108** | 官方 latest 镜像只带 74 个；`scripts/build-pansou.sh` 从源码重建并补齐上游 `main.go` **从没接线过的 34 个插件**（含 `javdb`） |
+| `pansou` | 网盘聚合插件 | **108** | 官方 latest 镜像只带 74 个；`scripts/docker/build-pansou.sh` 从源码重建并补齐上游 `main.go` **从没接线过的 34 个插件**（含 `javdb`） |
 | `sitesearch` | 垂直资源站 | **61** | 候选池共 3721 个（SearXNG/直连引擎反查 415 + 从 62 万条 TG 消息的链接里反查 2393 + 已知站清单 224），按"详情页真有分享链接"的判据探测，通过率 1.7~4.5%。**并行分片会让 probe-all 互相覆盖目录**（实测丢了 12 个），已改为从日志顺序合并 |
 | `apisources` | 公开 API | **20** | 学术/电子书/数据集/影视/动画：arxiv、crossref、openalex、europepmc、plos、doaj、osf、zenodo、datacite、figshare、archive.org、openlibrary、gutendex、wikisource、kitsu、tvmaze、yts、mangadex。为此给 API 层加了 **POST body、顶层数组、HTML link_re、per-API headers** 四种能力 |
 | `websearch` | 搜索引擎 | **8** | bing / baidu / ddg / sogou / so360 / naver / toutiao + **自建 SearXNG**（一个后端换十几个引擎，含直连被 429/403 的 google/brave/qwant） |
@@ -484,7 +518,7 @@ Discuz、DedeCMS、帝国 CMS…），并**自动推导详情页正则**，直�
 > 实测 Playwright + 本机真实 Chrome（有头、持久化 profile）等 25 秒仍是 Cloudflare
 > 的 "请稍候…" 挑战页，连 `cf_clearance` cookie 都拿不到。
 >
-> **真正能翻 10 倍的是"索引深度"**（见 `scripts/deepen-index.sh`）：
+> **真正能翻 10 倍的是"索引深度"**（见 `scripts/ops/deepen-index.sh`）：
 > `index crawl --deepen` 每轮把每个频道的抓取位置往历史推 N 页，反复跑就是线性加深。
 > 实测 60 页/频道 ≈ **+14 万条/轮**、单轮约 5~6 分钟；索引已从 63.3 万 → **102 万条**
 > （含链接 26.8 万 → 38.6 万，同比 +61% / +44%）。到这个速率，600 万条（10 倍）约 12 小时。
@@ -496,7 +530,7 @@ Discuz、DedeCMS、帝国 CMS…），并**自动推导详情页正则**，直�
 > ./scripts/ops/install-deepen.sh uninstall # 卸载（索引数据保留）
 > ```
 
-#### 覆盖率实测（2026-09-27，`scripts/coverage_estimate.py`）
+#### 覆盖率实测（2026-09-27，`scripts/eval/coverage_estimate.py`）
 
 方法借自生态学估计物种数的做法：各来源独立"捕获"分享链接，看它们彼此重合多少。重合越多，说明池子越接近被捞干。每个领域等距抽 5 个查询，共 60 个；只统计高相关（rel≥0.85）的网盘链接，按资源键判定是否同一条。
 
@@ -571,10 +605,10 @@ pan-sousuo/
 │   ├── catalog/                      # 资源站目录层：store / patterns / probe / health
 │   ├── adapters/                     # 数据源插件层：base / pansou / websearch / telegram / bilibili / btsearch / apisources / sitesearch
 │   ├── search/                       # 检索编排层：score / filters（补搜·别名·SFW）/ pipeline（并发·缓存·流式节流）
-│   ├── ops/                          # 运维任务层：maintain（定时维护）/ sweep（热门词死链巡检）
+│   ├── ops/                          # 运维任务层：maintain（定时维护）/ sweep（热门词死链巡检）/ doctor（只读系统诊断）
 │   ├── web/                          # Web UI 层：server（FastAPI）/ serializers / index.html（零构建单页）
-│   └── cli/                          # CLI 层：render / search / maintain / index / sites / channels
-└── tests/                            # 546 个离线测试（按 parsing/search/verify/index/catalog/adapters/ops/regression 分组）
+│   └── cli/                          # CLI 层：render / search / doctor / maintain / index / sites / channels
+└── tests/                            # 全离线测试（按 parsing/search/verify/index/catalog/adapters/ops/cli/architecture/regression 分组）
 ```
 
 ### 加一个新数据源
@@ -634,7 +668,7 @@ preview_min_new_hits: 25            # 或新增命中数达到这个量就立刻
 > 数值配置里的 `0` 是**合法值**，不会被"没配置"的默认值顶掉：`retries: 0` 就是不重试、
 > `budget: 0` 就是不限制、`relaxed_penalty: 0` 就是把补搜结果直接归零。
 > 读取统一走 `config.cfg_float / cfg_int / cfg_bool`（`cfg.get(k) or default` 会把 0 吃掉，
-> 这个坑项目里踩过三次，见 `tests/test_review_fixes.py`）。
+> 这个坑项目里踩过三次，见 `tests/regression/test_review_fixes.py`）。
 
 ---
 
@@ -642,7 +676,7 @@ preview_min_new_hits: 25            # 或新增命中数达到这个量就立刻
 
 | 限制 | 说明 / 下一步 |
 |---|---|
-| **公共 PanSou 实例不可靠** | 实测「三体」只有 41 条（百度 1 条），且频繁 400 / timeout / **429 / 403**。已支持多实例降级，**建议用 `scripts/start-pansou.sh` 自建**（374 条 / 百度 28 条 / 热缓存 0.17s） |
+| **公共 PanSou 实例不可靠** | 实测「三体」只有 41 条（百度 1 条），且频繁 400 / timeout / **429 / 403**。已支持多实例降级，**建议用 `scripts/docker/start-pansou.sh` 自建**（374 条 / 百度 28 条 / 热缓存 0.17s） |
 | **自建 PanSou 依赖 colima** | `colima start` 后容器才能用；容器设了 `--restart unless-stopped`，但重启电脑后需先起 colima |
 | **搜索引擎大多不可用** | 实测 2026-09-21：brave 429 / ecosia 403 / so.com 只有反爬壳 / yandex·mojeek·searx 零结果；可用的只剩 Bing、DuckDuckGo、搜狗。长期方案：自建 SearXNG（支持 JSON API，可聚合多引擎） |
 | **TG 索引需要时间养，且偏近期** | 212k 条消息里 2026 年占 68%。频道是"新片发布流"，经典老片很少重发 → 老资源主要靠 PanSou 插件层。建议定期 `index crawl --deepen`（可挂 cron），索引在 `.cache/` 不进 git |

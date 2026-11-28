@@ -10,7 +10,17 @@ cd "$(dirname "$0")" || exit 1
 PORT="${PANSEARCH_PORT:-8765}"
 URL="http://127.0.0.1:${PORT}"
 LOG=".cache/launcher.log"
+MAX_LOG_BYTES=524288
 mkdir -p .cache
+
+# 控制启动日志体积，避免长期追加无限增长
+if [ -f "$LOG" ]; then
+  log_bytes="$(wc -c < "$LOG" | tr -d '[:space:]')"
+  if [ "${log_bytes:-0}" -gt "$MAX_LOG_BYTES" ]; then
+    tail -n 1000 "$LOG" > "${LOG}.tmp" && mv "${LOG}.tmp" "$LOG"
+  fi
+fi
+printf '\n===== %s (port=%s) =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PORT" >>"$LOG"
 
 pause_exit() {
   echo
@@ -20,8 +30,8 @@ pause_exit() {
 
 echo "== pansearch =="
 
-# 1. 已经在跑：直接打开浏览器
-if curl -s -m 1 "${URL}/api/health" >/dev/null 2>&1; then
+# 1. 已经在跑：确认是 pansearch 本身后再打开浏览器
+if curl -sfm 1 "${URL}/api/health" 2>/dev/null | grep -q '"pansearch"'; then
   echo "网页服务已在运行，打开 ${URL}"
   open "$URL"
   sleep 1
@@ -39,6 +49,10 @@ if [ ! -x .venv/bin/pansearch ]; then
     echo "✗ 依赖安装失败，详情见 ${LOG}"
     pause_exit 1
   }
+  # 简繁归一依赖为可选项，失败不阻塞启动
+  if ! uv pip install -e ".[quality]" >>"$LOG" 2>&1; then
+    echo "⚠ 可选简繁归一依赖（.[quality]）安装失败，已跳过（见 ${LOG}）"
+  fi
 fi
 
 # 3. 后端容器：在跑就跳过，停了就 start，不存在才用脚本创建
@@ -70,6 +84,12 @@ else
   echo "⚠ 未安装 docker（brew install colima docker）：PanSou 将降级到公共实例"
 fi
 
-# 4. 网页服务（前台运行，会自动打开浏览器）
+# 4. 网页服务（前台运行，就绪后自动打开浏览器；非 Ctrl+C 异常退出时停留显示错误）
 echo "✓ 启动网页 ${URL}   —— 关闭此窗口即停止"
-exec .venv/bin/pansearch web --port "$PORT"
+.venv/bin/pansearch web --port "$PORT"
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then
+  echo "✗ 网页服务异常退出（退出码 ${rc}），详情见 ${LOG}"
+  pause_exit "$rc"
+fi
+exit 0
