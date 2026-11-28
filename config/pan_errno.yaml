@@ -26,7 +26,17 @@ services:
     # 注意：passcode 传对传错都返回 code 0（该接口不校验提取码），所以夸克只判生死
     code:
       "0": alive
+      "41004": not_found
       "41006": not_found
+      "41008": dead
+      "41010": dead
+      "41011": dead
+    code_contains:
+      "不存在": not_found
+      "失效": dead
+      "删除": dead
+      "违规": dead
+      "取消": dead
     http:
       "404": not_found
 
@@ -59,7 +69,8 @@ services:
       "4100012": need_pwd      # 请输入访问码
       "4100008": wrong_pwd     # 访问码错误
       "990002": not_found      # 参数错误
-    state_false_default: not_found
+    # 未知/限流错误码（如 990009 频繁操作）一律保守判 unknown，绝不写进永久死链
+    state_false_default: unknown
 
   tianyi:
     enabled: true

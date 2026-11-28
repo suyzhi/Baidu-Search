@@ -10,15 +10,16 @@ from ..core.config import cfg_float, cfg_int, pan_errno_config, verify_cfg
 from ..core.http import DEFAULT_UA, RateLimiter
 from ..core.models import PanType, Resource, Status, VerifyResult
 from .baidu import BaiduVerifier
-from .base import ServiceVerifier
+from .base import HttpSignal, ServiceCircuit, ServiceVerifier, capture_http_signals
 from .cache import VerifyCache
 from .services import SERVICE_VERIFIERS
 
 UA = DEFAULT_UA
+_NON_CACHEABLE = (Status.UNKNOWN, Status.UNCHECKED, Status.UNSUPPORTED)
 
 
 class VerifierPool:
-    """统一验活入口：按网盘类型分发到对应验活器，共享限速与缓存。
+    """统一验活入口：按网盘类型分发到对应验活器，共享限速、熔断与缓存。
 
     * 百度 -> 复用 BaiduVerifier（自带客户端与 Cookie 预热）
     * 其它已支持网盘 -> 本池的共享客户端
@@ -47,8 +48,27 @@ class VerifierPool:
             if verifier.enabled:
                 self.verifiers.append(verifier)
         self.limiters = {v.name: RateLimiter(v.qps) for v in self.verifiers}
+        for v in self.verifiers:
+            v.limiter = self.limiters[v.name]
+
+        circuit_threshold = max(1, cfg_int(vcfg, "circuit_threshold", 5))
+        raw_cds = vcfg.get("circuit_cooldowns")
+        circuit_cooldowns = (
+            tuple(float(x) for x in raw_cds)
+            if isinstance(raw_cds, (list, tuple)) and raw_cds
+            else (30.0, 120.0, 300.0)
+        )
+        self.circuits: dict[str, ServiceCircuit] = {
+            "baidu": ServiceCircuit(threshold=circuit_threshold, cooldowns=circuit_cooldowns),
+            **{
+                v.name: ServiceCircuit(threshold=circuit_threshold, cooldowns=circuit_cooldowns)
+                for v in self.verifiers
+            },
+        }
+
         self._client: httpx.AsyncClient | None = None
         self._early: dict[tuple[str, str | None], asyncio.Task] = {}
+        self._early_by_key: dict[str, asyncio.Task] = {}
         self._early_used = 0
         self.stats: dict = {
             "checked": 0, "cache_hit": 0, "alive": 0, "dead": 0, "error": 0,
@@ -88,11 +108,46 @@ class VerifierPool:
                 return v
         return None
 
+    def _service_name(self, pan_type: PanType) -> str | None:
+        if pan_type is PanType.BAIDU:
+            return "baidu"
+        svc = self._service_for(pan_type)
+        return svc.name if svc is not None else None
+
+    def _validates_password(self, res: Resource) -> bool:
+        """当前网盘验活器是否会校验提取码（不校验的网盘可按 res.key 复用 early 结果）。"""
+        if res.pan_type is PanType.BAIDU:
+            return not self.baidu.share_verify_bypassed
+        svc = self._service_for(res.pan_type)
+        return bool(getattr(svc, "validates_password", False)) if svc is not None else False
+
+    def _is_circuit_open(self, res: Resource) -> bool:
+        name = self._service_name(res.pan_type)
+        if name is None:
+            return False
+        circuit = self.circuits.get(name)
+        if circuit is None:
+            return False
+        return circuit.state == "open" or (
+            circuit.state == "half_open" and circuit.probe_in_flight
+        )
+
+    def _service_bucket(self, service: str) -> dict:
+        return self.stats["by_service"].setdefault(
+            service,
+            {
+                "checked": 0,
+                "alive": 0,
+                "dead": 0,
+                "other": 0,
+                "throttled": 0,
+                "circuit_open": 0,
+            },
+        )
+
     def _bump(self, service: str, status: Status) -> None:
         """只统计**按网盘**的分布；全局计数由 _tally 负责，避免重复计数。"""
-        bucket = self.stats["by_service"].setdefault(
-            service, {"checked": 0, "alive": 0, "dead": 0, "other": 0}
-        )
+        bucket = self._service_bucket(service)
         bucket["checked"] += 1
         if status.alive:
             bucket["alive"] += 1
@@ -126,6 +181,58 @@ class VerifierPool:
         mark = getattr(self.cache, "mark_dead", None)
         if mark is not None and result.status in (Status.DEAD, Status.NOT_FOUND):
             mark(res.key, result)
+        elif result.status.alive:
+            is_dead = getattr(self.cache, "is_dead", None)
+            clear_dead = getattr(self.cache, "clear_dead", None)
+            if is_dead is not None and clear_dead is not None and is_dead(res.key):
+                clear_dead(res.key)
+
+    @staticmethod
+    def _apply_hints(res: Resource, result: VerifyResult) -> None:
+        """把验活接口附带的真实标题/大小回填到资源：
+        * 非空 title_hint 始终追加到 res.titles（供后续重打分），但不覆盖已有的 res.title；
+        * 非空 size_hint 在 res.size 为空时补全。
+        """
+        title_hint = (result.title_hint or "").strip()
+        if title_hint:
+            if title_hint not in res.titles:
+                res.titles.append(title_hint)
+            if not res.title:
+                res.title = title_hint
+        size_hint = (result.size_hint or "").strip()
+        if size_hint and not res.size:
+            res.size = size_hint
+
+    def _circuit_open_result(self, res: Resource, service: str) -> VerifyResult:
+        """熔断开启时立刻返回 UNCHECKED：绝不判死、绝不缓存、绝不入 dead_links。"""
+        result = VerifyResult(
+            status=Status.UNCHECKED,
+            note=f"{res.pan_type.label} 触发限流冷却，稍后重试",
+            method="circuit_open",
+        )
+        res.verify = result
+        self._service_bucket(service)["circuit_open"] += 1
+        return result
+
+    def _record_circuit_signals(
+        self,
+        service: str,
+        circuit: ServiceCircuit,
+        signals: list[HttpSignal],
+        *,
+        is_probe: bool,
+    ) -> None:
+        throttled_hits = sum(1 for s in signals if s.throttled)
+        if throttled_hits:
+            self._service_bucket(service)["throttled"] += throttled_hits
+        failed = [s for s in signals if s.circuit_failure]
+        if failed:
+            retry_afters = [s.retry_after for s in failed if s.retry_after is not None]
+            circuit.record_failure(retry_after=max(retry_afters) if retry_afters else None)
+        elif signals:
+            circuit.record_success()
+        elif is_probe:
+            circuit.record_failure()
 
     # ---- 单个资源 ----
     def cached_result(self, res: Resource) -> VerifyResult | None:
@@ -134,8 +241,7 @@ class VerifierPool:
 
     def _apply_cached(self, res: Resource, result: VerifyResult) -> None:
         res.verify = result
-        if result.title_hint and not res.title:
-            res.title = result.title_hint
+        self._apply_hints(res, result)
         self._tally(result.status, cached=True)
         self._bump(res.pan_type.value, result.status)
 
@@ -152,11 +258,40 @@ class VerifierPool:
             return result
 
         if res.pan_type is PanType.BAIDU:
-            result = await self.baidu.verify(res, use_cache=use_cache)
-            cached = self._was_cached(result)
-            if not cached:
-                self._mark_dead(res, result)
-            self._tally(result.status, cached=cached)
+            if not res.surl:
+                result = await self.baidu.verify(res, use_cache=use_cache)
+                self._tally(result.status)
+                self._bump("baidu", result.status)
+                return result
+            if use_cache:
+                hit = self.cache.get(res.surl, res.pwd)
+                if hit is not None:
+                    self._apply_cached(res, hit)
+                    return hit
+            circuit = self.circuits["baidu"]
+            prev_state = circuit.state
+            if not circuit.allow_request():
+                return self._circuit_open_result(res, "baidu")
+            is_probe = prev_state != "closed"
+            finished = False
+            short_circuited = False
+            with capture_http_signals() as signals:
+                try:
+                    async with self.sem:
+                        if not is_probe and circuit.state == "open":
+                            short_circuited = True
+                        else:
+                            result = await self.baidu.verify(res, use_cache=False)
+                    finished = True
+                finally:
+                    if not finished and is_probe:
+                        circuit.release_probe()
+            if short_circuited:
+                return self._circuit_open_result(res, "baidu")
+            self._record_circuit_signals("baidu", circuit, signals, is_probe=is_probe)
+            self._mark_dead(res, result)
+            self._apply_hints(res, result)
+            self._tally(result.status, cached=False)
             self._bump("baidu", result.status)
             return result
 
@@ -176,26 +311,50 @@ class VerifierPool:
                 return hit
 
         assert self._client is not None, "VerifierPool 必须在 async with 中使用"
-        result = VerifyResult(status=Status.UNKNOWN, method=service.name)
-        for attempt in range(self.retries + 1):
-            await self.limiters[service.name].acquire()
-            try:
-                async with self.sem:
-                    result = await service.check(res, self._client)
-                break
-            except httpx.HTTPError as exc:
-                result = VerifyResult(
-                    status=Status.UNKNOWN, method=service.name, note=str(exc)[:80]
-                )
-                if attempt < self.retries:
-                    await asyncio.sleep(0.6 * (attempt + 1))
+        circuit = self.circuits[service.name]
+        prev_state = circuit.state
+        if not circuit.allow_request():
+            return self._circuit_open_result(res, service.name)
+        is_probe = prev_state != "closed"
 
-        if result.status is not Status.UNKNOWN:
+        result = VerifyResult(status=Status.UNKNOWN, method=service.name)
+        finished = False
+        short_circuited = False
+        with capture_http_signals() as signals:
+            try:
+                for attempt in range(self.retries + 1):
+                    await self.limiters[service.name].acquire()
+                    # 等待限速期间若熔断已打开，立刻短路，不再发出多余请求
+                    if not is_probe and circuit.state == "open":
+                        short_circuited = True
+                        break
+                    try:
+                        async with self.sem:
+                            if not is_probe and circuit.state == "open":
+                                short_circuited = True
+                                break
+                            result = await service.check(res, self._client)
+                        break
+                    except httpx.HTTPError as exc:
+                        result = VerifyResult(
+                            status=Status.UNKNOWN, method=service.name, note=str(exc)[:80]
+                        )
+                        if attempt < self.retries:
+                            await asyncio.sleep(0.6 * (attempt + 1))
+                finished = True
+            finally:
+                if not finished and is_probe:
+                    circuit.release_probe()
+
+        if short_circuited:
+            return self._circuit_open_result(res, service.name)
+
+        self._record_circuit_signals(service.name, circuit, signals, is_probe=is_probe)
+
+        if result.status not in _NON_CACHEABLE:
             self.cache.put(res.key, result, res.pwd)
             self._mark_dead(res, result)
-        # 验活接口顺带给的真实资源名，用来补全空标题（不覆盖已有的更好标题）
-        if result.title_hint and not res.title:
-            res.title = result.title_hint
+        self._apply_hints(res, result)
         res.verify = result
         self._tally(result.status)
         self._bump(service.name, result.status)
@@ -209,6 +368,14 @@ class VerifierPool:
     def _early_key(res: Resource) -> tuple[str, str | None]:
         return res.key, res.pwd
 
+    def _lookup_early(self, res: Resource) -> asyncio.Task | None:
+        task = self._early.get(self._early_key(res))
+        if task is not None:
+            return task
+        if not self._validates_password(res):
+            return self._early_by_key.get(res.key)
+        return None
+
     def prefetch(self, resources: list[Resource], *, limit: int = 0) -> int:
         """为（已按相关性排好的）资源提前发起联网验活，返回新发起的数量。
 
@@ -221,11 +388,17 @@ class VerifierPool:
             key = self._early_key(res)
             if key in self._early or not self.supports(res.pan_type):
                 continue
+            if not self._validates_password(res) and res.key in self._early_by_key:
+                continue
+            if self._is_circuit_open(res):
+                continue
             if self.cached_result(res) is not None:
                 continue
             self._early_used += 1
             # 在副本上验：各帧/收尾的 Resource 是重新构建的对象，结果按键回填
-            self._early[key] = asyncio.create_task(self.verify(res.model_copy(), use_cache=False))
+            task = asyncio.create_task(self.verify(res.model_copy(), use_cache=False))
+            self._early[key] = task
+            self._early_by_key.setdefault(res.key, task)
             started += 1
         return started
 
@@ -238,9 +411,16 @@ class VerifierPool:
 
     def _apply_early(self, res: Resource, result: VerifyResult) -> None:
         # 统计已在副本验活时计过，这里只回填
+        if (
+            res.pan_type is PanType.TIANYI
+            and res.pwd
+            and result.status is Status.NEED_PWD
+        ):
+            result = result.model_copy(
+                update={"status": Status.ALIVE, "note": None, "pwd_verified": False}
+            )
         res.verify = result
-        if result.title_hint and not res.title:
-            res.title = result.title_hint
+        self._apply_hints(res, result)
 
     async def _cancel_early(self) -> None:
         for task in self._early.values():
@@ -250,31 +430,44 @@ class VerifierPool:
             await asyncio.gather(*self._early.values(), return_exceptions=True)
 
     # ---- 批量 ----
-    async def verify_all(self, resources: list[Resource], *, budget: int = 0) -> None:
+    async def verify_all(
+        self,
+        resources: list[Resource],
+        *,
+        budget: int = 0,
+        no_cache: bool = False,
+    ) -> None:
         """预算只计未缓存的联网校验；先恢复全部缓存，再处理按相关性排好的候选。
 
         prefetch 已发起的验活计入预算；还没完成的和新发起的共用同一个 deadline。
+        no_cache=True 时跳过缓存与 early 复用，强制发起实时校验（供手动单卡复验）。
         """
         pending: list[Resource] = []
         awaiting: list[tuple[Resource, asyncio.Task]] = []
         for res in resources:
             if not self.supports(res.pan_type):
-                await self.verify(res)  # API 直链与不支持验活的类型无需网络。
+                await self.verify(res, use_cache=not no_cache)  # API 直链与不支持验活的类型无需网络。
                 continue
-            early = self._early.get(self._early_key(res))
-            if early is not None:
-                awaiting.append((res, early))
-                continue
-            cached = self.cached_result(res)
-            if cached is not None:
-                self._apply_cached(res, cached)
-            else:
-                pending.append(res)
+            if not no_cache:
+                early = self._lookup_early(res)
+                if early is not None:
+                    awaiting.append((res, early))
+                    continue
+                cached = self.cached_result(res)
+                if cached is not None:
+                    self._apply_cached(res, cached)
+                    continue
+            if self._is_circuit_open(res):
+                svc_name = self._service_name(res.pan_type)
+                if svc_name is not None:
+                    self._circuit_open_result(res, svc_name)
+                    continue
+            pending.append(res)
         self.stats["budget_skipped"] = 0
         self.stats["timeout_skipped"] = 0
         self.stats["early"] = self._early_used
         if budget > 0:
-            room = max(0, budget - self._early_used)
+            room = max(0, budget - (0 if no_cache else self._early_used))
             skipped, pending = pending[room:], pending[:room]
             self.stats["budget_skipped"] = len(skipped)
             for res in skipped:
@@ -282,8 +475,8 @@ class VerifierPool:
                     status=Status.UNCHECKED,
                     note=f"超出验活预算（最多新增 {budget} 次联网校验）",
                 )
-        deadline = float(self.cfg.get("deadline", 8.0)) if budget > 0 else 0
-        waiting = [task for _, task in awaiting if not task.done()]
+        deadline = cfg_float(self.cfg, "deadline", 8.0) if budget > 0 else 0.0
+        waiting = list(dict.fromkeys(task for _, task in awaiting if not task.done()))
         jobs = asyncio.gather(
             *(self.verify(r, use_cache=False) for r in pending),
             *waiting,

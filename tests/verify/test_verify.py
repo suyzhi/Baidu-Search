@@ -202,3 +202,225 @@ async def test_shorturlinfo_errno_table(tmp_path, short_errno, expected):
     verifier = make_verifier(tmp_path, record(seen, short_errno=short_errno))
     out = await verifier.verify(make_resource(None))
     assert out.status is expected
+
+
+# ---------------------------------------------------------------- shorturlinfo title_hint
+async def test_shorturlinfo_extracts_title_hint(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/shorturlinfo" in url:
+            surl = request.url.params.get("shorturl", "")
+            if surl.endswith("A"):
+                return httpx.Response(200, json={"errno": 0, "title": "  沙丘2 4K HDR  "})
+            if surl.endswith("B"):
+                return httpx.Response(200, json={"errno": -9, "title": "三体全集"})
+            if surl.endswith("C"):
+                return httpx.Response(200, json={"errno": 0, "title": "   "})
+            return httpx.Response(200, json={"errno": 140, "title": "已删除不该用"})
+        if "/share/verify" in url:
+            return httpx.Response(200, json={"errno": -62})
+        return httpx.Response(200, text="ok")
+
+    verifier = make_verifier(tmp_path, handler)
+
+    def _res(suffix: str, pwd: str | None = None):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1AbCdEfGhIjKlMnOpQr{suffix}", pwd=pwd)]
+        )[0]
+
+    r_alive = await verifier.verify(_res("A"))
+    assert r_alive.status is Status.ALIVE
+    assert r_alive.title_hint == "沙丘2 4K HDR"
+    assert r_alive.pwd_verified is False
+
+    r_need = await verifier.verify(_res("B"))
+    assert r_need.status is Status.NEED_PWD
+    assert r_need.title_hint == "三体全集"
+    assert r_need.pwd_verified is False
+
+    r_blank = await verifier.verify(_res("C"))
+    assert r_blank.status is Status.ALIVE
+    assert r_blank.title_hint is None
+
+    r_dead = await verifier.verify(_res("D"))
+    assert r_dead.status is Status.NOT_FOUND
+    assert r_dead.title_hint is None
+
+    # -62 回退路径同样能带回 shorturlinfo 的 title_hint，且 pwd_verified 保持 False
+    r_fb = await verifier.verify(_res("B", pwd="abcd"))
+    assert r_fb.status is Status.NEED_PWD
+    assert r_fb.title_hint == "三体全集"
+    assert r_fb.pwd_verified is False
+
+
+# ---------------------------------------------------------------- 自适应 -62 旁路
+async def test_baidu_neg62_bypass_default_threshold_preserves_small_calls(tmp_path):
+    """默认阈值 3：前 2 次 -62 不旁路，第 3 次触发旁路，后续直走 shorturlinfo。"""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        if "/share/verify" in path:
+            return httpx.Response(200, json={"errno": -62})
+        if "/api/shorturlinfo" in path:
+            return httpx.Response(200, json={"errno": -9, "title": "演示标题"})
+        return httpx.Response(200, text="ok")
+
+    now = [100.0]
+    verifier = BaiduVerifier(
+        cfg={"cache_ttl_hours": 6, "rate_limit_qps": 0, "concurrency": 1, "timeout": 5, "retries": 0},
+        cache=VerifyCache(tmp_path / "cache.sqlite3"),
+        clock=lambda: now[0],
+    )
+    verifier._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier._warmed = True
+
+    def _link(i: int):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1AbCdEfGhIjKlMnOp{i:04d}", pwd="abcd")]
+        )[0]
+
+    try:
+        # 第 1、2 次：未达阈值 3，不进入旁路
+        await verifier.verify(_link(1))
+        await verifier.verify(_link(2))
+        assert verifier.share_verify_bypassed is False
+        assert calls.count("/share/verify") == 2
+
+        # 第 3 次：达到阈值 3，进入旁路
+        await verifier.verify(_link(3))
+        assert verifier.share_verify_bypassed is True
+        assert calls.count("/share/verify") == 3
+
+        # 第 4~10 次：全部跳过 share/verify，只打 shorturlinfo（10 条共 13 次请求而非 20 次）
+        for i in range(4, 11):
+            out = await verifier.verify(_link(i))
+            assert out.status is Status.NEED_PWD
+            assert out.pwd_verified is False
+            assert out.title_hint == "演示标题"
+        assert calls.count("/share/verify") == 3
+        assert calls.count("/api/shorturlinfo") == 10
+        assert len(calls) == 13
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_neg62_bypass_five_links_six_requests_and_probe_recovery(tmp_path):
+    """5 条链接触发 -62 旁路只需 6 次请求（而非 10 次），冷却到期后单条探测可自动恢复。"""
+    calls: list[str] = []
+    sv_errno = [-62]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        if "/share/verify" in path:
+            return httpx.Response(200, json={"errno": sv_errno[0]})
+        if "/api/shorturlinfo" in path:
+            return httpx.Response(200, json={"errno": -9, "title": "恢复测试"})
+        return httpx.Response(200, text="ok")
+
+    now = [1000.0]
+    verifier = BaiduVerifier(
+        cfg={
+            "cache_ttl_hours": 6,
+            "rate_limit_qps": 0,
+            "concurrency": 1,
+            "timeout": 5,
+            "retries": 0,
+            "share_verify_bypass_threshold": 1,
+            "share_verify_bypass_cooldown": 60.0,
+        },
+        cache=VerifyCache(tmp_path / "cache.sqlite3"),
+        clock=lambda: now[0],
+    )
+    verifier._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier._warmed = True
+
+    def _link(i: int):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1BypassLinkToken{i:04d}", pwd="abcd")]
+        )[0]
+
+    try:
+        for i in range(5):
+            out = await verifier.verify(_link(i))
+            assert out.status is Status.NEED_PWD
+            assert out.pwd_verified is False
+            assert out.title_hint == "恢复测试"
+
+        # 第 1 条走了 share/verify(-62) + shorturlinfo，后 4 条直走 shorturlinfo -> 总计 6 次而非 10 次
+        assert len(calls) == 6
+        assert calls.count("/share/verify") == 1
+        assert calls.count("/api/shorturlinfo") == 5
+        assert verifier.share_verify_bypassed is True
+
+        # 冷却到期：探测仍返回 -62 -> 重新进入冷却，后续链接继续旁路
+        now[0] += 61.0
+        assert verifier.share_verify_bypassed is False
+        out_probe_fail = await verifier.verify(_link(10))
+        assert out_probe_fail.status is Status.NEED_PWD
+        assert calls.count("/share/verify") == 2
+        assert verifier.share_verify_bypassed is True
+
+        await verifier.verify(_link(11))
+        assert calls.count("/share/verify") == 2  # 冷却中跳过
+
+        # 再次冷却到期：百度恢复返回 0 -> 探测成功，自动退出旁路并恢复码已验证
+        now[0] += 61.0
+        sv_errno[0] = 0
+        out_recover = await verifier.verify(_link(12))
+        assert out_recover.status is Status.ALIVE
+        assert out_recover.pwd_verified is True
+        assert verifier.share_verify_bypassed is False
+        assert calls.count("/share/verify") == 3
+
+        # 恢复后后续链接正常走 share/verify
+        out_next = await verifier.verify(_link(13))
+        assert out_next.status is Status.ALIVE
+        assert out_next.pwd_verified is True
+        assert calls.count("/share/verify") == 4
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_limiter_penalizes_429_403_and_rewards_normal(tmp_path):
+    """429/403 联动 RateLimiter.penalize(retry_after)，正常响应联动 reward()。"""
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "0"}, text="rate limited"),
+        httpx.Response(403, headers={"Retry-After": "0"}, text="forbidden"),
+        httpx.Response(200, json={"errno": 0, "title": "正常"}),
+        httpx.Response(200, json={"errno": 0, "title": "正常"}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0) if responses else httpx.Response(200, json={"errno": 0})
+
+    verifier = BaiduVerifier(
+        cfg={"cache_ttl_hours": 6, "rate_limit_qps": 100.0, "concurrency": 1, "timeout": 5, "retries": 0},
+        cache=VerifyCache(tmp_path / "cache.sqlite3"),
+    )
+    verifier._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    verifier._warmed = True
+    base_interval = verifier.limiter.interval
+
+    def _link(i: int):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1LimitTokenTest{i:04d}")]
+        )[0]
+
+    try:
+        r1 = await verifier.verify(_link(1))
+        assert r1.status is Status.UNKNOWN
+        assert verifier.limiter.interval == pytest.approx(base_interval * 2.0)
+
+        r2 = await verifier.verify(_link(2))
+        assert r2.status is Status.UNKNOWN
+        assert verifier.limiter.interval == pytest.approx(base_interval * 4.0)
+
+        penalized_interval = verifier.limiter.interval
+        r3 = await verifier.verify(_link(3))
+        assert r3.status is Status.ALIVE
+        assert verifier.limiter.interval < penalized_interval
+    finally:
+        await verifier.__aexit__()
