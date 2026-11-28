@@ -29,18 +29,15 @@ import urllib.parse
 
 import httpx
 
-from ..config import cfg_float, cfg_int
-from ..extract import extract_from_text
-from ..models import RawHit
-from ..query import query_terms
-from ..routing import classify
-from ..util import RateLimiter
+from ..core.config import cfg_float, cfg_int
+from ..parsing.extract import extract_from_text
+from ..core.models import RawHit
+from ..parsing.query import query_terms
+from ..parsing.routing import classify
+from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
-UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+UA = DEFAULT_UA
 
 DEFAULT_SITES: list[dict] = [
     {

@@ -4,6 +4,16 @@
 
 **百度网盘优先 + 全类型兜底**（夸克 / 阿里云盘 / 115 / 迅雷 / 天翼 / 123 / UC / PikPak / 磁力）。
 
+### 2026-09-30：索引保鲜 + 永久死链 + 翻到哪验到哪 + 同作品先出一条
+
+- **索引停在 9 月初的问题**：每小时的定时任务只做"向历史深挖"，9 月 27 日 433 个频道全部挖到底后，新消息就再也进不来。链接最多的几个频道，库里最新一条停在 09-03～09-13。现在 `scripts/deepen-index.sh` 每轮先**抓最新**：每个频道翻到上次已有的位置就停，已追平的频道只花 1 次请求。每频道最多翻 50 页，没追平的部分记成**缺口**（`gap_hi/gap_lo`），下一轮先补缺口，再抓最新，中间不会漏一段。之后才深挖，最后做死链巡检。
+- **定时任务空转**：频道清单里有 9 对只差大小写的重复频道（`Quark_Movies` / `quark_movies`）。频道名归并时，浅的游标整行覆盖了深的游标，每轮都从最新页重翻 100 页：每小时 3600 多次请求，索引只多几条。现在清单按小写去重，归并时两行游标取并集。最新页连续 3 轮为空的频道（已失效或关了网页预览）先暂停，每天重试一次。
+- **计数不准**：`upsert` 把原样覆盖的消息也算成"新增"（日志每轮显示"新增 2.4 万条"，实际只多几条）。内容没变的消息现在直接跳过，不再删了重建 FTS 倒排；频道计数改为增量更新，不再每轮全量扫大频道的正文。
+- **永久死链**：联网验活明确返回"失效 / 不存在"的链接，写进 `dead_links` 表，不随缓存过期；超时、风控、未知都不算。只看存活时，这些链接在打分和验活之前就被剔掉，不再占验活预算。升级时会从验活缓存回填已有的死链（本机 2199 条）。`pansearch index dead` 查看，`--clear` / `--key` 撤销。消息本身不删。
+- **死链巡检**：`pansearch index sweep`。取最近 30 天搜索次数最多的词，把本地索引里排在前面、还没验过的链接先验。每轮 150 条，**每天最多 3000 条**，防止被网盘接口风控。网页端的搜索现在也会记进搜索历史（原来只有命令行记），巡检按这份历史挑词。
+- **翻到哪验到哪**：搜索时的验活预算只覆盖最相关的一批。点「显示更多」、切换网盘类型或搜索完成时，新露出来的"未校验"卡片会自动送到 `POST /api/verify` 去验。验完就地更新状态，只看存活时死链直接消失。界面上没有新增按钮。
+- **同作品先出一条**：排序只加一层调整，不隐藏任何结果。同一层（失效与否 × 匹配档 × 确定性档）里，每个作品先出最好的一条，同作品的其余链接排到这一层所有作品的第一条之后。"同作品"的判定很保守：标题去掉标点、繁简统一后，前 48 个字完全相同才算。例如「三体」（只查 TG 索引）前 30 名里原来有 13 条是同一条合集帖拆出来的链接，现在前 20 名里只剩 1 条。
+
 ### 2026-09-26：索引涨到 473 万条之后的提速 + 边抓边验 + 新网页
 
 TG 索引从 62.8 万条长到 **473 万条 / 10 GB** 后，下面那张 09-13 的耗时表已经不成立：同一批查询实测回到了秒级，个别查询要 45~75 秒。这一轮针对的就是这个。
@@ -48,9 +58,9 @@ TG 索引从 62.8 万条长到 **473 万条 / 10 GB** 后，下面那张 09-13 �
 
 ```bash
 .venv/bin/python -m pytest -q
-.venv/bin/python scripts/quality_eval.py --gate
-.venv/bin/python scripts/fulltest.py --offline --no-verify --gate
-.venv/bin/python scripts/benchmark_search.py --database .cache/tg_index.sqlite3
+.venv/bin/python scripts/eval/quality_eval.py --gate
+.venv/bin/python scripts/eval/fulltest.py --offline --no-verify --gate
+.venv/bin/python scripts/eval/benchmark_search.py --database .cache/tg_index.sqlite3
 ```
 
 `quality_eval.py` 使用可审阅的固定相关性标签，独立计算实际返回条目的 precision、标注相关资源的 recall 与 NDCG。18 个查询覆盖别名、标点、多词意图、软件符号、繁简、画质和版本；它是回归样本，**不代表全网总体准确率**。`fulltest.py` 的 200 个查询用于真实索引覆盖与词面诊断，按实际被评估条目计算分母，不能把这个指标当独立语义准确率。GitHub CI 运行单元测试和独立标注门槛。
@@ -84,12 +94,12 @@ cd pan-sousuo
 uv venv && uv pip install -e ".[web,dev]"
 
 # ① 先把 PanSou 聚合引擎跑起来（强烈推荐，召回差 7 倍）
-./scripts/build-pansou.sh          # 可选但强烈建议：官方镜像只带 74 个插件，
+./scripts/docker/build-pansou.sh   # 可选但强烈建议：官方镜像只带 74 个插件，
                                    # 源码里还有 35 个没接线的 —— 自建后 107 个
-./scripts/start-pansou.sh          # 需要 colima：brew install colima docker
+./scripts/docker/start-pansou.sh   # 需要 colima：brew install colima docker
 
 # ①.5 自建 SearXNG（可选）：一个后端换回十几个引擎（含直连被墙的 Google）
-./scripts/start-searxng.sh         # 端口 8889，配置在 config/searxng/settings.yml
+./scripts/docker/start-searxng.sh  # 端口 8889，配置在 config/searxng/settings.yml
 
 # ② 建立 TG 频道索引（召回主力，越深越全）
 .venv/bin/pansearch index crawl --pages 3             # 136 频道 × 3 页 ≈ 30 秒
@@ -136,10 +146,10 @@ pansearch maintain --force --no-index --verify-limit 400   # 只做复验
 验活缓存过期后**要等下一次搜索**才会重验 —— 冷门关键词可能几个月没人搜，链接就几个月没人复核。
 
 ```bash
-./scripts/install-schedule.sh          # 装成 launchd 定时任务（每 6 小时一轮，可先 print 预览）
-./scripts/install-schedule.sh status   # 看是否在跑 + 最近一次报告
-./scripts/install-schedule.sh print    # 只打印 plist 不安装（plutil -lint 可直接校验）
-./scripts/install-schedule.sh uninstall
+./scripts/ops/install-schedule.sh          # 装成 launchd 定时任务（每 6 小时一轮，可先 print 预览）
+./scripts/ops/install-schedule.sh status   # 看是否在跑 + 最近一次报告
+./scripts/ops/install-schedule.sh print    # 只打印 plist 不安装（plutil -lint 可直接校验）
+./scripts/ops/install-schedule.sh uninstall
 ```
 
 一轮维护实测（2026-09-21，50 秒）：
@@ -481,9 +491,9 @@ Discuz、DedeCMS、帝国 CMS…），并**自动推导详情页正则**，直�
 >
 > 常驻方式（推荐，nohup 会随会话结束被回收）：
 > ```bash
-> ./scripts/install-deepen.sh              # 装成 launchd：每 1 小时一轮 × 3 次 × 100 页
-> ./scripts/install-deepen.sh status       # 看是否在跑 + 最近进度 + 当前索引量
-> ./scripts/install-deepen.sh uninstall    # 卸载（索引数据保留）
+> ./scripts/ops/install-deepen.sh          # 装成 launchd：每 1 小时一轮 × 3 次 × 100 页
+> ./scripts/ops/install-deepen.sh status   # 看是否在跑 + 最近进度 + 当前索引量
+> ./scripts/ops/install-deepen.sh uninstall # 卸载（索引数据保留）
 > ```
 
 #### 覆盖率实测（2026-09-27，`scripts/coverage_estimate.py`）
@@ -535,42 +545,36 @@ jikan（504）、hathitrust（403）、standardebooks 与 gutenberg 的 HTML 搜
 
 ```
 pan-sousuo/
-├── scripts/
-│   ├── build-pansou.sh       # 从源码自建 PanSou（补齐上游没接线的 35 个插件）
-│   ├── start-pansou.sh       # 一键自建 PanSou（colima + Docker）
-│   └── start-searxng.sh      # 自建 SearXNG（一个后端换十几个引擎）
+├── 启动 pansearch.command            # macOS 双击启动入口
+├── docs/
+│   └── 规划方案.md                   # 项目初始架构规划与决策记录
 ├── config/
-│   ├── sources.yaml          # 数据源开关 / 权重 / 限速 / 各源 deadline
-│   ├── tg_channels.txt       # 389 个 TG 网盘分享频道（跨领域）
-│   ├── aliases.yaml          # 中文俗称 → 实际检索词（大气合成器→Omnisphere）
-│   ├── sites.yaml            # 资源站目录（跨领域，含垂直标签）
-│   ├── sites_candidates.txt  # 待探测的候选域名
-│   ├── baidu_errno.yaml      # 百度 errno 码表（实测校准）
-│   └── pan_errno.yaml        # 夸克/阿里/115/天翼 码表（实测校准）
+│   ├── sources.yaml                  # 数据源开关 / 权重 / 限速 / 各源 deadline
+│   ├── tg_channels.txt               # TG 网盘分享频道清单（跨领域）
+│   ├── aliases.yaml                  # 中文俗称 → 实际检索词（大气合成器→Omnisphere）
+│   ├── apis.yaml                     # 公开 API 数据源配置（学术/电子书/漫画/影视）
+│   ├── sites.yaml                    # 资源站目录（跨领域，含垂直标签）
+│   ├── sites_candidates.txt          # 待探测的候选域名
+│   ├── baidu_errno.yaml              # 百度 errno 码表（实测校准）
+│   ├── pan_errno.yaml                # 夸克/阿里/115/天翼 码表（实测校准）
+│   └── searxng/settings.yml          # SearXNG 运行时配置模板
+├── scripts/
+│   ├── docker/                       # 容器构建与启停（build-pansou / start-pansou / start-searxng）
+│   ├── ops/                          # 定时索引深挖与维护（deepen-index / install-deepen / install-schedule）
+│   ├── eval/                         # 评测与基准（quality_eval / fulltest / benchmark_search / coverage_estimate）
+│   └── deepen-index.sh               # 兼容转发壳（保障已安装的 launchd 任务无缝运行）
 ├── src/pansearch/
-│   ├── models.py             # RawHit / Resource / VerifyResult / 状态枚举
-│   ├── adapters/
-│   │   ├── base.py           # 适配器基类 + 注册表（新增源 = 加一个文件）
-│   │   ├── pansou.py         # A 环：聚合引擎
-│   │   ├── bilibili.py       # C 环：B 站内搜（WBI 签名 + 简介 + 评论区）
-│   │   ├── telegram.py       # C 环：TG 频道（查本地索引）
-│   │   ├── sitesearch.py     # 垂直资源站（VST/软件）：搜索→跟进详情页→抽链接
-│   │   └── websearch.py      # B 环：搜索引擎两阶段
-│   ├── tgindex.py            # TG 频道抓取 + SQLite 索引（召回主力）
-│   ├── extract.py            # 链接 / 提取码抽取（两遍扫描，全局贪心配对）
-│   ├── normalize.py          # URL & 提取码归一 + 网盘类型识别
-│   ├── dedupe.py             # 分享指纹去重合并
-│   ├── verify.py             # 百度验活（share/verify + shorturlinfo）
-│   ├── verifiers.py          # 验活调度池（夸克/阿里/115/天翼）+ 失效剔除 prune()
-│   ├── sitecatalog.py        # 资源站目录 + 搜索模板探测 + 健康度
-│   ├── routing.py            # 查询垂直领域识别（决定打哪些站）
-│   ├── score.py              # 排序打分（相关性幂次闸门 + 全乘法加成）
-│   ├── store.py              # SQLite 验活缓存 / 搜索日志
-│   ├── pipeline.py           # 并发编排（单源超时隔离 + 验活预算 + 放宽查询）
-│   ├── cli.py                # CLI
-│   ├── webapp.py             # Web API
-│   └── web/index.html        # 单页 UI（零构建）
-└── tests/                    # 447 个离线测试
+│   ├── core/                         # 基础层：models / config / logging / http（限速与统一 UA）
+│   ├── parsing/                      # 纯解析层（无 I/O）：query / routing / normalize / extract / dedupe
+│   ├── verify/                       # 验活层：cache（TTL + 永久死链）/ base / baidu / services / pool
+│   ├── index/                        # 本地索引层：text（CJK bigram/IDF）/ parser / store / search / crawler / harvest
+│   ├── catalog/                      # 资源站目录层：store / patterns / probe / health
+│   ├── adapters/                     # 数据源插件层：base / pansou / websearch / telegram / bilibili / btsearch / apisources / sitesearch
+│   ├── search/                       # 检索编排层：score / filters（补搜·别名·SFW）/ pipeline（并发·缓存·流式节流）
+│   ├── ops/                          # 运维任务层：maintain（定时维护）/ sweep（热门词死链巡检）
+│   ├── web/                          # Web UI 层：server（FastAPI）/ serializers / index.html（零构建单页）
+│   └── cli/                          # CLI 层：render / search / maintain / index / sites / channels
+└── tests/                            # 546 个离线测试（按 parsing/search/verify/index/catalog/adapters/ops/regression 分组）
 ```
 
 ### 加一个新数据源
@@ -578,7 +582,7 @@ pan-sousuo/
 ```python
 # src/pansearch/adapters/mysite.py
 from .base import Adapter, register
-from ..models import RawHit
+from ..core.models import RawHit
 
 @register
 class MySiteAdapter(Adapter):
@@ -589,7 +593,7 @@ class MySiteAdapter(Adapter):
         ...
 ```
 
-在 `config/sources.yaml` 里加一段 `mysite: {enabled: true, ...}` 即可。单个源超时/报错**不影响整体结果**，只会在摘要里提示。
+在 `src/pansearch/adapters/__init__.py` 导入它，并在 `config/sources.yaml` 里加一段 `mysite: {enabled: true, ...}` 即可。单个源超时/报错**不影响整体结果**，只会在摘要里提示。
 
 ---
 
@@ -669,7 +673,7 @@ preview_min_new_hits: 25            # 或新增命中数达到这个量就立刻
 ## 开发
 
 ```bash
-.venv/bin/python -m pytest -q        # 495 个测试，全离线，五秒左右跑完
+.venv/bin/python -m pytest -q        # 546 个测试，全离线，几秒内跑完
 ```
 
 测试锁住了几个关键结论（token 形式、errno 码表、提取码不串味、缓存键带提取码、状态权重是乘法），改动这些逻辑时会立刻报警。

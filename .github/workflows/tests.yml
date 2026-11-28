@@ -17,6 +17,6 @@ jobs:
       - run: python -m pytest -q -p no:cacheprovider
         env:
           PYTHONDONTWRITEBYTECODE: '1'
-      - run: python scripts/quality_eval.py --gate
+      - run: python scripts/eval/quality_eval.py --gate
         env:
           PYTHONDONTWRITEBYTECODE: '1'

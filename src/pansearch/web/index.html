@@ -144,7 +144,7 @@
   <footer>
     <div>⚠️ 本工具仅做<b>公开链接的检索与索引</b>，不下载、不存储、不破解、不绕过验证码。搜索结果均来自第三方公开索引，请自行判断合法性与版权。</div>
     <div>数据源：Telegram 频道本地索引 ｜ PanSou 聚合引擎 ｜ B 站简介与评论 ｜ BT 站 ｜ 资源站站内搜索 ｜ 多搜索引擎 ｜ 公开 API</div>
-    <div>切换网盘类型在本地筛选，不会重新搜索；验活预算按全部类型的相关性分配。命令行版：<b>pansearch search</b>。</div>
+    <div>切换网盘类型在本地筛选，不会重新搜索；验活预算按全部类型的相关性分配，翻到后面的未校验结果会自动补验。命令行版：<b>pansearch search</b>。</div>
   </footer>
 </div>
 <div class="toast" id="toast" role="status"></div>
@@ -164,6 +164,9 @@ let activeType = '', shown = PAGE;
 let activeSearch = null, generation = 0;
 let last = null, lastPending = false, lastSecs = '0';
 const cards = new Map();            // url -> {sig, el}：进度帧之间复用节点，列表不闪、不丢焦点
+// 按需验活：搜索时的验活预算只覆盖最相关的一批，翻到哪里再验到哪里
+const checking = new Set(), requested = new Set();
+const DEAD = new Set(['dead', 'not_found']);
 
 // ---- 主题（仅本机偏好，存不了也不影响使用）----
 function setTheme(t){
@@ -190,7 +193,7 @@ $('#typeFilters').addEventListener('click', e => {
   shown = PAGE;
   syncChips();
   syncUrl(false);
-  if (last) renderResults();
+  if (last) { renderResults(); verifyShown(); }
 });
 function syncChips(){
   const counts = (last && last.type_counts) || {};
@@ -247,8 +250,45 @@ resultsEl.addEventListener('click', e => {
   const btn = e.target.closest('[data-copy]');
   if (btn) navigator.clipboard.writeText(btn.dataset.copy).then(
     () => toast('已复制链接'), () => toast('复制失败，请手动选择'));
-  if (e.target.closest('.morebtn')) { shown += PAGE; renderResults(); }
+  if (e.target.closest('.morebtn')) { shown += PAGE; renderResults(); verifyShown(); }
 });
+
+function visibleList(){
+  const all = last.results || [];
+  // 只看存活时，按需验活新验出的死链直接消失（服务端返回的初始列表已剔除过）
+  const hideDead = $('#aliveOnly').checked;
+  return all.filter(r => (!activeType || r.pan_type === activeType) && !(hideDead && DEAD.has(r.status)));
+}
+
+async function verifyShown(){
+  if (!last || lastPending || !$('#doVerify').checked) return;
+  const gen = generation;
+  const batch = visibleList().slice(0, shown)
+    .filter(r => r.status === 'unchecked' && !requested.has(r.url)).slice(0, 60);
+  if (!batch.length) return;
+  batch.forEach(r => { requested.add(r.url); checking.add(r.url); });
+  renderResults();
+  let data = null;
+  try {
+    const resp = await fetch('/api/verify', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({items: batch.map(r => ({url: r.url, pwd: r.pwd}))})});
+    if (resp.ok) data = await resp.json();
+  } catch (e) {}
+  if (gen !== generation) return;
+  batch.forEach(r => checking.delete(r.url));
+  const got = new Map(((data && data.results) || []).map(v => [v.url, v]));
+  let newlyAlive = 0;
+  batch.forEach(r => {
+    const v = got.get(r.url);
+    if (!v) return;
+    if (v.alive && !r.alive) newlyAlive++;
+    Object.assign(r, v);
+  });
+  last.alive_count += newlyAlive;
+  renderSummary();
+  renderResults();
+  verifyShown();          // 死链消失后窗口里可能补进新的未校验结果
+}
 
 async function doSearch(push = true){
   const kw = $('#kw').value.trim();
@@ -259,7 +299,7 @@ async function doSearch(push = true){
   const gen = ++generation;
   syncUrl(push);
   document.title = kw + ' · pansearch';
-  last = null; shown = PAGE; cards.clear();
+  last = null; shown = PAGE; cards.clear(); checking.clear(); requested.clear();
   syncChips();
   resultsEl.innerHTML = '<div class="empty"><span class="spinner"></span>正在检索，有结果后立即显示…</div>';
   summaryEl.innerHTML = ''; sourcesEl.innerHTML = '';
@@ -282,6 +322,7 @@ async function doSearch(push = true){
       last = event.data; lastPending = !complete;
       lastSecs = ((Date.now() - t0) / 1000).toFixed(1);
       render();
+      if (complete) verifyShown();
     };
     while (true) {
       const {value, done} = await reader.read();
@@ -344,6 +385,7 @@ function renderSummary(){
 
   const more = [];
   if (d.pruned) more.push('剔除失效 <b>' + d.pruned + '</b>');
+  if (d.dead_skipped) more.push('跳过已知死链 <b>' + d.dead_skipped + '</b>');
   if (d.irrelevant_pruned) more.push('过滤无关 <b>' + d.irrelevant_pruned + '</b>');
   if (d.adult_pruned || d.nsfw_pruned) more.push('过滤成人源 <b>' + ((d.adult_pruned || 0) + (d.nsfw_pruned || 0)) + '</b>');
   if (d.verify_timeout_skipped) more.push('验活超时待校验 <b>' + d.verify_timeout_skipped + '</b>');
@@ -380,7 +422,8 @@ function statusClass(s){
 
 function cardHtml(r){
   const badges = [
-    '<span class="badge ' + statusClass(r.status) + '">' + esc(r.status_label) + '</span>',
+    checking.has(r.url) ? '<span class="badge"><span class="spinner"></span>校验中</span>'
+      : '<span class="badge ' + statusClass(r.status) + '">' + esc(r.status_label) + '</span>',
     '<span class="badge pan">' + esc(r.pan_label) + '</span>'
   ];
   if (r.hit_count > 1) badges.push('<span class="badge">命中 ' + r.hit_count + ' 次</span>');
@@ -403,7 +446,7 @@ function cardHtml(r){
 
 function renderResults(){
   const all = last.results || [];
-  const list = activeType ? all.filter(r => r.pan_type === activeType) : all;
+  const list = visibleList();
   if (!list.length) {
     cards.clear();
     resultsEl.innerHTML = lastPending
@@ -413,7 +456,7 @@ function renderResults(){
     return;
   }
   const nodes = list.slice(0, shown).map(r => {
-    const sig = [r.status, r.status_label, r.display_title, r.pwd, r.note, r.hit_count, r.sources.length, r.size].join('\u0001');
+    const sig = [r.status, r.status_label, checking.has(r.url), r.display_title, r.pwd, r.note, r.hit_count, r.sources.length, r.size].join('\u0001');
     let c = cards.get(r.url);
     if (!c) {
       c = {sig: null, el: document.createElement('div')};

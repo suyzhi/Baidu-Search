@@ -23,18 +23,16 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..config import cfg_bool, cfg_float, cfg_int
-from ..extract import extract_from_text, html_to_text, page_title
-from ..models import RawHit
-from ..query import query_terms
-from ..routing import GENERAL_VERTICAL, classify
-from ..sitecatalog import SiteEntry, SiteHealth, extract_detail_urls, load_catalog
+from ..core.http import DEFAULT_UA
+from ..core.config import cfg_bool, cfg_float, cfg_int
+from ..parsing.extract import extract_from_text, html_to_text, page_title
+from ..core.models import RawHit
+from ..parsing.query import query_terms
+from ..parsing.routing import GENERAL_VERTICAL, classify
+from ..catalog import SiteEntry, SiteHealth, extract_detail_urls, load_catalog
 from .base import Adapter, publish_hits, register
 
-UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+UA = DEFAULT_UA
 
 # 内置站点清单（可用 config 覆盖）。result_re 用来从搜索结果页挑详情页。
 DEFAULT_SITES: list[dict] = [

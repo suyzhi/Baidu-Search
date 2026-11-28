@@ -22,15 +22,13 @@ from typing import Any
 
 import httpx
 
-from ..config import CONFIG_DIR, cfg_float
-from ..models import RawHit
-from ..routing import classify
+from ..core.http import DEFAULT_UA
+from ..core.config import CONFIG_DIR, cfg_float
+from ..core.models import RawHit
+from ..parsing.routing import classify
 from .base import Adapter, publish_hits, register
 
-UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+UA = DEFAULT_UA
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
 _TAG_RE = re.compile(r"<{tag}[^>]*>(.*?)</{tag}>", re.I | re.S)
 

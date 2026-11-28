@@ -7,8 +7,8 @@ from contextvars import ContextVar
 
 import httpx
 
-from ..config import cfg_bool, cfg_float
-from ..models import RawHit
+from ..core.config import cfg_bool, cfg_float
+from ..core.models import RawHit
 
 REGISTRY: dict[str, type["Adapter"]] = {}
 # 每个源/查询独立的收集器，子协程继承；超时仍可取回已完成的页面。

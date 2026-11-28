@@ -22,11 +22,11 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..config import cfg_bool, cfg_float, cfg_int
-from ..extract import extract_from_text, html_to_text
-from ..models import RawHit
-from ..normalize import URL_RE
-from ..util import RateLimiter
+from ..core.config import cfg_bool, cfg_float, cfg_int
+from ..parsing.extract import extract_from_text, html_to_text
+from ..core.models import RawHit
+from ..parsing.normalize import URL_RE
+from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
 DEFAULT_ENGINES = {
@@ -45,10 +45,7 @@ DEFAULT_TEMPLATES = [
     '"{kw}" 百度网盘 下载 提取码',
 ]
 
-UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+UA = DEFAULT_UA
 
 # 阶段 2 不该去抓的域名（搜索引擎自身 / 自家 CDN / 统计 / 导航站）
 # 注意：不要排除整个 baidu.com —— 贴吧(tieba.baidu.com)正是高价值内容源

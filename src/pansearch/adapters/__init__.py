@@ -1,7 +1,27 @@
-"""适配器注册：import 即注册。"""
+"""适配器注册：import 即注册全部 7 个内置数据源适配器。"""
 
-from . import apisources, pansou, sitesearch, telegram, websearch  # noqa: F401
-from .base import REGISTRY, Adapter, register
+from . import (  # noqa: F401
+    apisources,
+    bilibili,
+    btsearch,
+    pansou,
+    sitesearch,
+    telegram,
+    websearch,
+)
+from .base import REGISTRY, Adapter, partial_hits, publish_hits, register
 
-__all__ = ["REGISTRY", "Adapter", "register", "apisources", "pansou",
-           "sitesearch", "telegram", "websearch"]
+__all__ = [
+    "REGISTRY",
+    "Adapter",
+    "apisources",
+    "bilibili",
+    "btsearch",
+    "pansou",
+    "partial_hits",
+    "publish_hits",
+    "register",
+    "sitesearch",
+    "telegram",
+    "websearch",
+]

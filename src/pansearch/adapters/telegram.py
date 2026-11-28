@@ -13,12 +13,12 @@ import re
 
 import httpx
 
-from ..config import cfg_bool, cfg_float, cfg_int
-from ..extract import _parse_time, excerpt
-from ..models import RawHit
-from ..normalize import URL_RE, pwd_from_url
-from ..query import matching_text
-from ..tgindex import TgCrawler, TgIndex, load_channels
+from ..core.config import cfg_bool, cfg_float, cfg_int
+from ..parsing.extract import _parse_time, excerpt
+from ..core.models import RawHit
+from ..parsing.normalize import URL_RE, pwd_from_url
+from ..parsing.query import matching_text
+from ..index import TgCrawler, TgIndex, ensure_index, load_channels
 from .base import Adapter, register
 
 
@@ -157,23 +157,6 @@ class TelegramAdapter(Adapter):
                     continue
         return hits
 
-
-async def ensure_index(pages: int = 1, *, deepen: bool = False,
-                       concurrency: int = 12) -> dict:
-    """供 CLI 调用的便捷入口。"""
-    index = TgIndex()
-    try:
-        channels = load_channels()
-        if not channels:
-            return {"error": "频道清单为空，请检查 config/tg_channels.txt"}
-        moved = index.normalize_channel_keys(channels)
-        crawler = TgCrawler(concurrency=concurrency, index=index)
-        stats = await crawler.crawl(channels, pages=pages, deepen=deepen)
-        if moved:
-            stats["rekeyed"] = moved
-        return stats
-    finally:
-        index.close()
 
 
 __all__ = ["TelegramAdapter", "ensure_index", "asyncio"]

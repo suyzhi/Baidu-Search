@@ -16,11 +16,11 @@ import time
 
 import httpx
 
-from ..config import cfg_float, cfg_int
-from ..extract import _parse_time
-from ..models import PanType, RawHit
-from ..normalize import detect_pan_type, pwd_from_url
-from ..query import normalize_text, subject_terms, term_present
+from ..core.config import cfg_float, cfg_int
+from ..parsing.extract import _parse_time
+from ..core.models import PanType, RawHit
+from ..parsing.normalize import detect_pan_type, pwd_from_url
+from ..parsing.query import normalize_text, subject_terms, term_present
 from .base import Adapter, register
 
 DEFAULT_INSTANCES = ["https://so.252035.xyz"]

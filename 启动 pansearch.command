@@ -61,8 +61,8 @@ if command -v docker >/dev/null 2>&1; then
     colima start >>"$LOG" 2>&1 || true
   fi
   if docker info >/dev/null 2>&1; then
-    ensure_container pansou scripts/start-pansou.sh
-    ensure_container searxng scripts/start-searxng.sh
+    ensure_container pansou scripts/docker/start-pansou.sh
+    ensure_container searxng scripts/docker/start-searxng.sh
   else
     echo "⚠ Docker 未就绪：PanSou 将降级到公共实例（召回会少一些）"
   fi
