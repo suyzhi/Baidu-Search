@@ -5,7 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from ..core.models import PanType, RawHit, Resource
-from .normalize import detect_pan_type, normalize_url, parse_baidu, pwd_from_url, resource_key
+from .normalize import (
+    detect_pan_type,
+    normalize_url,
+    parse_baidu,
+    pwd_from_url,
+    resource_key,
+    safe_urlsplit,
+)
 
 
 def _pick_longer(a: str | None, b: str | None) -> str | None:
@@ -29,10 +36,16 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
     ranks: dict[str, dict[str, float]] = {}
 
     for hit in hits:
-        pwd = hit.pwd or pwd_from_url(hit.url)
         pan_type = detect_pan_type(hit.url)
         if pan_type is PanType.OTHER:
-            continue
+            parsed = safe_urlsplit(hit.url)
+            if hit.kind == "api" and parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+                pan_type = PanType.DIRECT
+            else:
+                continue
+        pwd = hit.pwd or (
+            None if pan_type in (PanType.MAGNET, PanType.DIRECT) else pwd_from_url(hit.url)
+        )
 
         surl: str | None = None
         if pan_type is PanType.BAIDU:

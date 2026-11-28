@@ -60,10 +60,9 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("drive.uc.cn", PanType.UC),
     ("mypikpak.com", PanType.PIKPAK),
     ("pikpak.me", PanType.PIKPAK),
-    # 直链资源（API 来源）：文献 / 漫画 / 公版书。
-    # 学术与漫画爬页面基本爬不到（JS 渲染/反爬），但 arXiv / Crossref / OpenAlex /
-    # MangaDex 都有公开 API —— 把这些结果当一等资源收进来，
-    # 否则这两个垂直领域永远是空的。
+    # 直链资源（API 来源）：文献 / 漫画 / 公版书 / 影视直链。
+    # 学术与漫画爬页面基本爬不到（JS 渲染/反爬），但公开 API 能稳定返回结构化链接 ——
+    # 把 config/apis.yaml 的活跃域名同步到这里，避免在 dedupe/extract 层被静默丢弃。
     ("arxiv.org", PanType.DIRECT),
     ("doi.org", PanType.DIRECT),
     ("openalex.org", PanType.DIRECT),
@@ -72,24 +71,60 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("gutenberg.org", PanType.DIRECT),
     ("standardebooks.org", PanType.DIRECT),
     ("openlibrary.org", PanType.DIRECT),
+    ("doabooks.org", PanType.DIRECT),
+    ("oapen.org", PanType.DIRECT),
+    ("figshare.com", PanType.DIRECT),
+    ("zenodo.org", PanType.DIRECT),
+    ("datacite.org", PanType.DIRECT),
+    ("archive.org", PanType.DIRECT),
+    ("europepmc.org", PanType.DIRECT),
+    ("wikisource.org", PanType.DIRECT),
+    ("plos.org", PanType.DIRECT),
+    ("osf.io", PanType.DIRECT),
+    ("doaj.org", PanType.DIRECT),
+    ("yts.mx", PanType.DIRECT),
+    ("yts.lt", PanType.DIRECT),
     ("libgen.", PanType.DIRECT),
     ("sci-hub.", PanType.DIRECT),
 ]
 
-PWD_KEYWORDS = (
-    r"(?:pwd|passwd|password|passcode|code|提取码|提取碼|访问码|訪問碼|"
-    r"提取密码|訪問密碼|访问密码|密码|密碼)"
+_CJK_PWD_KEYWORDS = (
+    r"(?:提取密码|訪問密碼|访问密码|提取码|提取碼|访问码|訪問碼|密码|密碼)"
 )
+_ASCII_PWD_KEYWORDS = r"(?<![A-Za-z])(?:password|passcode|passwd|pwd)"
+PWD_KEYWORDS = rf"(?:{_CJK_PWD_KEYWORDS}|{_ASCII_PWD_KEYWORDS}|(?<![A-Za-z])code)"
 
-# 带关键词的提取码：pwd=abcd / 提取码: abcd / 密码 abcd
+_OPEN_WRAP = r"[「『\"'（(【\[]?"
+_PWD_SEP_CJK = rf"\s*(?:是|为|：|:|＝|=)?\s*{_OPEN_WRAP}\s*"
+_PWD_SEP_ASCII = rf"(?:\s*(?:是|为|：|:|＝|=)\s*{_OPEN_WRAP}\s*|\s+{_OPEN_WRAP}\s*|[「『\"'（(【\[]\s*)"
+# 裸 `code` 必须跟显式分隔符（:/：/=/＝），避免误吃 "LeetCode 1024" / "VS Code 2024" / "Source Code 1024"
+_PWD_SEP_CODE = rf"\s*(?:：|:|＝|=)\s*{_OPEN_WRAP}\s*"
+
+# 带关键词的提取码：pwd=abcd / 提取码: abcd / 密码 abcd / 提取码:abcd复制这段内容
+# 末尾用 (?![A-Za-z0-9]) 而非 \b：Python 3 的 \w 含中文，\b 在 "abcd复制" 处会失配。
 PWD_RE = re.compile(
-    rf"{PWD_KEYWORDS}\s*(?:是|为|：|:|＝|=)?\s*[「『\"'（(【\[]?\s*([A-Za-z0-9]{{4}})\b",
+    rf"(?:{_CJK_PWD_KEYWORDS}{_PWD_SEP_CJK}"
+    rf"|{_ASCII_PWD_KEYWORDS}{_PWD_SEP_ASCII}"
+    rf"|(?<![A-Za-z])code{_PWD_SEP_CODE})"
+    r"([A-Za-z0-9]{4})(?![A-Za-z0-9])",
     re.I,
 )
 # 裸的括号提取码：（abcd）
 BARE_PWD_RE = re.compile(r"[（(【\[]\s*([A-Za-z0-9]{4})\s*[）)】\]]")
+# 括号里常见但绝不是提取码的 4 位年份 / 音视频格式 / 发布标签（保守拦截）
+_YEAR_PWD_RE = re.compile(r"^(?:19\d\d|20[0-3]\d)$")
+_NON_PWD_BARE: frozenset[str] = frozenset({
+    "flac", "alac", "opus", "mp4a", "ac30", "lpcm", "mpeg", "webm", "avif", "webp",
+    "x264", "x265", "h264", "h265", "hevc", "xvid", "divx",
+    "1080", "2160", "4320", "720p", "480p", "576p", "hdr1", "bdmv", "hdtv", "webd", "dvdr", "imax", "ntsc",
+    "epub", "mobi", "azw3", "djvu", "docx", "xlsx", "pptx", "html", "json", "yaml",
+    "vst3", "midi", "amzn", "hmax", "dsnp", "atvp", "dual", "subs", "raws", "full", "demo", "beta", "free",
+})
 # url 里的 query / fragment 形态
-URL_PWD_RE = re.compile(r"[?&#](?:pwd|password|passwd|pwd=)=?([A-Za-z0-9]{4})\b", re.I)
+URL_PWD_RE = re.compile(
+    r"[?&#](?:pwd|password|passwd|pwd=)=?([A-Za-z0-9]{4})(?![A-Za-z0-9])",
+    re.I,
+)
 # 分享链接本体（含 URL 编码形态）
 # 字符类排除：全角标点、各类括号引号，以及**所有中日韩字符**
 #   —— 否则 "https://drive.uc.cn/s/xxx我用夸克" 会把中文吃进 URL，产出坏链接
@@ -173,6 +208,14 @@ def detect_pan_type(url: str) -> PanType:
     return PanType.OTHER
 
 
+def is_bare_pwd(token: str) -> bool:
+    """判断括号里的 4 位裸串是否可能是提取码（排除年份与常见媒体/格式标签）。"""
+    if not token or len(token) != 4:
+        return False
+    low = token.lower()
+    return low not in _NON_PWD_BARE and not _YEAR_PWD_RE.match(low)
+
+
 def find_pwd(text: str) -> str | None:
     """从一段文本里找提取码。"""
     if not text:
@@ -180,9 +223,9 @@ def find_pwd(text: str) -> str | None:
     m = PWD_RE.search(text)
     if m:
         return m.group(1)
-    m = BARE_PWD_RE.search(text)
-    if m:
-        return m.group(1)
+    for m in BARE_PWD_RE.finditer(text):
+        if is_bare_pwd(m.group(1)):
+            return m.group(1)
     return None
 
 
@@ -255,6 +298,9 @@ def normalize_url(pan_type: PanType, url: str, surl: str | None, pwd: str | None
         return _strip_magnet_dn(url)
     parsed = safe_urlsplit(url)
     if parsed.scheme and parsed.netloc:
+        if pan_type is PanType.DIRECT and parsed.query:
+            # 直链资源（如 PLOS ?id=... / libgen ?md5=...）的查询串即资源标识，不能截掉
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{parsed.query}"
         # 去掉跟踪参数，保留路径
         return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
     return url
@@ -271,6 +317,8 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
         return f"magnet:{url}"
     parsed = safe_urlsplit(url)
     path = parsed.path.rstrip("/")
+    if pan_type is PanType.DIRECT and parsed.hostname and parsed.query:
+        return f"{pan_type.value}:{parsed.hostname}{path}?{parsed.query}"
     if path:
         return f"{pan_type.value}:{parsed.hostname}{path}"
     return f"{pan_type.value}:{url}"

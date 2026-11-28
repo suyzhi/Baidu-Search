@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 
 from ..core.models import PanType, RawHit
-from .query import query_terms, subject_terms
+from .query import normalize_text, query_terms, subject_terms
 from .normalize import (
     BARE_PAN_RE,
     BARE_PWD_RE,
@@ -15,6 +15,7 @@ from .normalize import (
     PWD_RE,
     URL_RE,
     detect_pan_type,
+    is_bare_pwd,
     looks_like_share,
     parse_baidu,
     pwd_from_url,
@@ -24,6 +25,10 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t\u00a0]+")
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _TERM_SPLIT = re.compile(r"[\s,，、/|·]+")
+# 磁力与直链不存在网盘提取码，不得参与提取码配对（防止抢走相邻网盘链接的提取码或误挂年份）
+_NO_PWD_TYPES = frozenset({PanType.MAGNET, PanType.DIRECT})
+# 裸括号候选只允许紧贴链接右侧出现，绝不往前去吃电影年份 / 格式标签
+_BARE_PWD_MAX_DIST = 25
 
 
 def excerpt(text: str | None, keyword: str | None, width: int = 90) -> str:
@@ -44,11 +49,31 @@ def excerpt(text: str | None, keyword: str | None, width: int = 90) -> str:
     # 按查询顺序找：第一个词是主题词，优先用它定位。
     # 不能取"最早出现"的那个词 —— 「沙丘 2」的 "2" 会在 "2026" 里就命中，
     # 结果又把片段拉回开头，等于没修。
+    norm_flat: str | None = None
     pos = -1
     for term in terms:
-        found = flat.lower().find(term.lower())
+        norm_term = normalize_text(term)
+        if not norm_term:
+            continue
+        found = flat.lower().find(norm_term)
         if found >= 0:
             pos = found
+            break
+        if norm_flat is None:
+            norm_flat = normalize_text(flat)
+        found = norm_flat.find(norm_term)
+        if found >= 0:
+            if len(norm_flat) == len(flat):
+                pos = found
+            else:
+                lo, hi = 0, len(flat)
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    if len(normalize_text(flat[:mid])) < found:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                pos = lo
             break
 
     if pos < 0:
@@ -78,7 +103,7 @@ def page_title(raw: str) -> str | None:
     return t or None
 
 
-def _parse_time(value: object) -> datetime | None:
+def parse_time(value: object) -> datetime | None:
     if not value:
         return None
     if isinstance(value, datetime):
@@ -90,6 +115,10 @@ def _parse_time(value: object) -> datetime | None:
         except ValueError:
             continue
     return None
+
+
+# 向后兼容别名（待调用方统一迁到公开的 parse_time）
+_parse_time = parse_time
 
 
 def extract_from_text(
@@ -107,10 +136,10 @@ def extract_from_text(
     """从一段文本里抽出所有网盘链接，并把提取码配给"最近的那个链接"。
 
     提取码归属采用两遍扫描（这是必需的，否则相邻链接的提取码会互相串味）：
-      第 1 遍 找出所有链接、所有提取码候选
-      第 2 遍 每个提取码分配给距离最近的链接（出现在链接之前的加罚分）
+      第 1 遍 找出所有链接、所有提取码候选（显式提取码优先并压制重叠裸括号）
+      第 2 遍 按 (优先级, 距离) 全局贪心配对（排除磁力/直链；裸括号只配右侧近邻）
     """
-    when = _parse_time(shared_at)
+    when = parse_time(shared_at)
 
     # ---- 第 1 遍：找链接 ----
     links: list[dict] = []
@@ -135,7 +164,7 @@ def extract_from_text(
                 "end": end,
                 "url": url,
                 "pan_type": pan_type,
-                "pwd": pwd_from_url(url),
+                "pwd": None if pan_type in _NO_PWD_TYPES else pwd_from_url(url),
             }
         )
         spans.append((start, end))
@@ -168,20 +197,45 @@ def extract_from_text(
     def inside_link(pos: int) -> bool:
         return any(s <= pos < e for s, e in occupied)
 
-    # ---- 第 1 遍（续）：找提取码候选，排除落在链接内部的（那是 URL 自带的）----
-    candidates: list[tuple[int, str]] = []
-    for pattern in (PWD_RE, BARE_PWD_RE):
-        for pm in pattern.finditer(text):
-            if inside_link(pm.start()):
-                continue
-            candidates.append((pm.start(), pm.group(1)))
+    # ---- 第 1 遍（续）：找提取码候选，显式关键词优先级 0，裸括号优先级 1 ----
+    # 排除落在链接内部的（URL 自带），并按值区间去重：显式 "提取码(abcd)" 压制同位置的裸 "(abcd)"，
+    # 防止同一个提取码被塞进候选两次并泄漏给下一条链接。
+    candidates: list[tuple[int, int, str]] = []       # (priority, pos, value)
+    explicit_val_spans: list[tuple[int, int]] = []
 
-    # ---- 第 2 遍：全局贪心配对 —— 每个提取码只归给最近的那个链接 ----
+    for pm in PWD_RE.finditer(text):
+        if inside_link(pm.start()) or inside_link(pm.start(1)):
+            continue
+        candidates.append((0, pm.start(), pm.group(1)))
+        explicit_val_spans.append((pm.start(1), pm.end(1)))
+
+    for pm in BARE_PWD_RE.finditer(text):
+        if inside_link(pm.start()) or inside_link(pm.start(1)):
+            continue
+        val = pm.group(1)
+        if not is_bare_pwd(val):
+            continue
+        vs, ve = pm.start(1), pm.end(1)
+        if any(s < ve and vs < e for s, e in explicit_val_spans):
+            continue
+        candidates.append((1, pm.start(), val))
+
+    # ---- 第 2 遍：全局贪心配对 —— 显式提取码优先，每个提取码只归给最近的网盘链接 ----
     # （每个链接独立找"最近的码"是不够的：同一个码会被相邻链接重复认领）
     left_penalty = 20   # "提取码 xxxx 链接 ..." 比 "链接 ... 提取码 xxxx" 少见
-    pairs: list[tuple[int, int, int]] = []          # (距离, 码下标, 链接下标)
-    for pi, (pos, _value) in enumerate(candidates):
+    bare_window = min(window, _BARE_PWD_MAX_DIST)
+    pairs: list[tuple[int, int, int, int]] = []       # (priority, 距离, 码下标, 链接下标)
+    for pi, (priority, pos, _value) in enumerate(candidates):
         for li, lk in enumerate(links):
+            if lk["pan_type"] in _NO_PWD_TYPES:
+                continue
+            if priority == 1:
+                if pos < lk["end"]:
+                    continue
+                dist = pos - lk["end"]
+                if dist <= bare_window:
+                    pairs.append((priority, dist, pi, li))
+                continue
             if pos >= lk["end"]:
                 dist = pos - lk["end"]
             elif pos < lk["start"]:
@@ -189,18 +243,18 @@ def extract_from_text(
             else:
                 continue
             if dist <= window:
-                pairs.append((dist, pi, li))
+                pairs.append((priority, dist, pi, li))
 
     pairs.sort()
     used_pwd: set[int] = set()
-    for _dist, pi, li in pairs:
+    for _priority, _dist, pi, li in pairs:
         if pi in used_pwd or links[li]["pwd"]:
             continue
-        links[li]["pwd"] = candidates[pi][1]
+        links[li]["pwd"] = candidates[pi][2]
         used_pwd.add(pi)
 
     for lk in links:
-        if not lk["pwd"]:
+        if not lk["pwd"] and lk["pan_type"] not in _NO_PWD_TYPES:
             lk["pwd"] = pwd_hint or None
 
     seen: set[str] = set()

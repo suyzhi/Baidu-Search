@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
+from .query import normalize_text
+
 # 各垂直领域的特征词（小写匹配）。中英混排，覆盖常见说法。
 VERTICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
     "movie": (
@@ -74,14 +76,53 @@ GENERAL_VERTICAL = "general"
 _SPLIT = re.compile(r"[\s,，、/|·+]+")
 
 
+def _compile_keyword(word: str) -> re.Pattern[str] | None:
+    """ASCII 特征词加词边界，防止 ape/mac/rom/ost/ui/daw/ova 在英文词内部误触发；
+    CJK 特征词保持子串匹配。"""
+    if word == "4k":
+        return re.compile(r"(?<![a-z0-9])4k(?=(?:hdr(?:10)?|dv|sdr)?(?![a-z0-9]))")
+    if word.isascii():
+        return re.compile(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])")
+    left = r"(?<![a-z0-9])" if (word[0].isascii() and word[0].isalnum()) else ""
+    right = r"(?![a-z0-9])" if (word[-1].isascii() and word[-1].isalnum()) else ""
+    if left or right:
+        return re.compile(left + re.escape(word) + right)
+    return None
+
+
 @lru_cache(maxsize=1)
-def _lowered_keywords() -> dict[str, tuple[tuple[str, int], ...]]:
-    """预排序：长词优先，避免 "4k" 抢在 "4k hdr" 前面重复计分。"""
-    out: dict[str, tuple[tuple[str, int], ...]] = {}
+def _lowered_keywords() -> dict[str, tuple[tuple[str, int, re.Pattern[str] | None], ...]]:
+    """预排序并预编译：长词优先，避免嵌套词重复计分（如 sci-hub 里的 sci、4k hdr 里的 4k）。"""
+    out: dict[str, tuple[tuple[str, int, re.Pattern[str] | None], ...]] = {}
     for vertical, words in VERTICAL_KEYWORDS.items():
-        pairs = sorted(((w.lower(), len(w)) for w in words), key=lambda x: -x[1])
-        out[vertical] = tuple(pairs)
+        entries: list[tuple[str, int, re.Pattern[str] | None]] = []
+        for w in words:
+            low = normalize_text(w)
+            entries.append((low, len(low), _compile_keyword(low)))
+        entries.sort(key=lambda x: -x[1])
+        out[vertical] = tuple(entries)
     return out
+
+
+def _find_spans(text: str, word: str, pattern: re.Pattern[str] | None) -> list[tuple[int, int]]:
+    if pattern is not None:
+        return [(m.start(), m.end()) for m in pattern.finditer(text)]
+    spans: list[tuple[int, int]] = []
+    start = 0
+    step = len(word)
+    while True:
+        idx = text.find(word, start)
+        if idx < 0:
+            break
+        spans.append((idx, idx + step))
+        start = idx + step
+    return spans
+
+
+def _normalize_routing_query(kw: str | None) -> str:
+    if not kw:
+        return ""
+    return " ".join(normalize_text(kw).split())
 
 
 def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
@@ -90,15 +131,23 @@ def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
     命中强度 = 命中的特征词个数，长词加权（"4k hdr" 比 "4k" 更能说明问题）。
     一个都没命中时返回 []，调用方应只使用通用站点。
     """
-    text = (kw or "").strip().lower()
+    text = _normalize_routing_query(kw)
     if not text:
         return []
     scores: dict[str, float] = {}
     for vertical, words in _lowered_keywords().items():
         score = 0.0
-        for word, weight in words:
-            if word in text:
+        covered: list[tuple[int, int]] = []
+        for word, weight, pattern in words:
+            spans = _find_spans(text, word, pattern)
+            fresh = [
+                (s, e)
+                for s, e in spans
+                if not any(cs <= s and e <= ce for cs, ce in covered)
+            ]
+            if fresh:
                 score += 1.0 + weight / 10.0     # 长词稍微加点权
+                covered.extend(fresh)
         if score:
             scores[vertical] = score
     if not scores:
@@ -109,12 +158,23 @@ def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
 
 def keyword_hints(kw: str) -> list[str]:
     """从查询里抽出可用于筛选站内结果的领域特征词（暂时未用于打分，留给后续）。"""
-    text = (kw or "").lower()
+    text = _normalize_routing_query(kw)
+    if not text:
+        return []
     hits: list[str] = []
     for words in _lowered_keywords().values():
-        for word, _ in words:
-            if word in text and word not in hits:
-                hits.append(word)
+        covered: list[tuple[int, int]] = []
+        for word, _, pattern in words:
+            spans = _find_spans(text, word, pattern)
+            fresh = [
+                (s, e)
+                for s, e in spans
+                if not any(cs <= s and e <= ce for cs, ce in covered)
+            ]
+            if fresh:
+                covered.extend(fresh)
+                if word not in hits:
+                    hits.append(word)
     return hits
 
 

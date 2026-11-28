@@ -139,3 +139,141 @@ def test_safe_hostname_normal_case():
     from pansearch.parsing.normalize import safe_hostname
 
     assert safe_hostname("https://Pan.Baidu.com/s/1abc") == "pan.baidu.com"
+
+
+# ---------------------------------------------------------------- 公开 API 直链与去重
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://directory.doabooks.org/handle/20.500.12854/136739",
+        "https://library.oapen.org/handle/20.500.12657/12345",
+        "https://figshare.com/articles/dataset/demo/123456",
+        "https://zenodo.org/records/123456",
+        "https://commons.datacite.org/doi.org/10.1234/demo",
+        "https://archive.org/details/some_book",
+        "https://europepmc.org/article/MED/123456",
+        "https://zh.wikisource.org/wiki/%E8%AB%96%E8%AA%9E",
+        "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0001",
+        "https://osf.io/abcde/",
+        "https://doaj.org/article/abcdef123456",
+        "https://yts.mx/movies/dune-2021",
+        "https://yts.lt/movies/dune-2021",
+    ],
+)
+def test_detect_pan_type_active_api_hosts(url):
+    assert detect_pan_type(url) is PanType.DIRECT
+
+
+def test_every_enabled_api_entry_survives_build_resources():
+    """配置完整性回归：config/apis.yaml 里每一条 enabled API 都必须进入结果（PanType.DIRECT），
+    不能在 dedupe.build_resources 里被当成 PanType.OTHER 静默丢弃。"""
+    import re
+    from pathlib import Path
+    from urllib.parse import urlsplit
+
+    import yaml
+
+    from pansearch.core.models import RawHit
+    from pansearch.parsing.dedupe import build_resources
+
+    cfg_path = Path(__file__).resolve().parents[2] / "config" / "apis.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    enabled = [api for api in data.get("apis", []) if api.get("enabled", True)]
+    assert enabled
+
+    for api in enabled:
+        tpl = api.get("link_template")
+        if tpl:
+            sample_url = re.sub(r"\{[^}]+\}", "sample123", tpl)
+        else:
+            sp = urlsplit(api["url"])
+            sample_url = f"{sp.scheme}://{sp.netloc}/item/sample123"
+        hit = RawHit(
+            source=f"api:{api['name']}",
+            kind="api",
+            url=sample_url,
+            title=f"Sample result from {api['name']}",
+        )
+        resources = build_resources([hit])
+        assert len(resources) == 1, f"API {api['name']} ({sample_url}) was dropped!"
+        assert resources[0].pan_type is PanType.DIRECT, api["name"]
+
+
+def test_build_resources_api_fallback_rules():
+    from pansearch.core.models import RawHit
+    from pansearch.parsing.dedupe import build_resources
+
+    # 未知域名的 http(s) API 命中升级为 PanType.DIRECT（例如 datacite 指向任意出版商）
+    ok = build_resources([
+        RawHit(source="api:datacite", kind="api", url="https://publisher.example.org/paper/42", title="Paper"),
+    ])
+    assert len(ok) == 1
+    assert ok[0].pan_type is PanType.DIRECT
+
+    # 非 http(s)、畸形 URL、或非 api 来源的未知域名依然丢弃
+    dropped = build_resources([
+        RawHit(source="api:bad", kind="api", url="ftp://publisher.example.org/paper/42", title="FTP"),
+        RawHit(source="api:bad2", kind="api", url="http://a：b/x", title="Malformed"),
+        RawHit(source="web", kind="websearch", url="https://publisher.example.org/paper/42", title="Web"),
+    ])
+    assert dropped == []
+
+
+def test_direct_url_preserves_query_identity():
+    """PLOS / libgen 等直链用 query 参数区分条目，归一化和去重键不能把 query 截掉。"""
+    u1 = "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0001"
+    u2 = "https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0002"
+    assert normalize_url(PanType.DIRECT, u1, None, None) == u1
+    assert resource_key(PanType.DIRECT, u1, None) != resource_key(PanType.DIRECT, u2, None)
+
+
+# ---------------------------------------------------------------- 提取码正则与过滤
+def test_pwd_extraction_cjk_boundary_and_ascii_guards():
+    from pansearch.parsing.normalize import find_pwd, is_bare_pwd
+
+    # 中文紧贴在 4 位码后面时也能抽出
+    assert find_pwd("提取码:abcd复制这段内容") == "abcd"
+    assert find_pwd("密码：k3m9请尽快保存") == "k3m9"
+    assert pwd_from_url("https://pan.baidu.com/s/1abc?pwd=abcd复制") == "abcd"
+
+    # 英文词尾含 code 或裸 code 后无分隔符绝不误抓
+    assert find_pwd("LeetCode 1024 刷题指南") is None
+    assert find_pwd("LeetCode: 1024 刷题指南") is None
+    assert find_pwd("VS Code 2024 安装包") is None
+    assert find_pwd("Source Code 1024") is None
+    assert find_pwd("password1234") is None
+
+    # 显式分隔符的 code / pwd 正常命中
+    assert find_pwd("access code: a1b2") == "a1b2"
+    assert find_pwd("code=9z8y") == "9z8y"
+    assert find_pwd("pwd: k3m9") == "k3m9"
+    assert find_pwd("passcode=8x2k") == "8x2k"
+
+    # 裸括号里的年份 / 常见 4 字符媒体标签拦截，显式提取码不受影响
+    for non_pwd in ("1999", "2024", "2030", "FLAC", "x264", "x265", "HEVC",
+                    "1080", "2160", "720p", "epub", "mobi", "azw3", "BDMV",
+                    "H264", "H265", "mp4a", "ALAC", "Opus", "hdr1", "webd", "ac30"):
+        assert not is_bare_pwd(non_pwd), non_pwd
+        assert find_pwd(f"资源 ({non_pwd})") is None
+        assert find_pwd(f"资源 [{non_pwd}]") is None
+
+    assert is_bare_pwd("k3m9")
+    assert find_pwd("资源 (k3m9)") == "k3m9"
+    assert find_pwd("提取码: 2024") == "2024"
+
+
+def test_parsing_layer_is_pure_python():
+    """红线：src/pansearch/parsing/ 必须 100% 纯 Python（零 sqlite3 / httpx 导入）。"""
+    import ast
+    from pathlib import Path
+
+    parsing_dir = Path(__file__).resolve().parents[2] / "src" / "pansearch" / "parsing"
+    forbidden = {"sqlite3", "httpx"}
+    for py_file in parsing_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden, f"{py_file.name} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden, f"{py_file.name} imports {node.module}"

@@ -199,3 +199,210 @@ async def test_pipeline_filters_generic_word_only_results(monkeypatch):
     assert any("MATLAB" in (t or "") for t in titles)
     assert not any("河神" in (t or "") for t in titles), "只命中通用词的结果必须被丢弃"
     assert out.irrelevant_pruned >= 1
+
+
+# ---------------------------------------------------------------- 垂直路由边界与繁简归一
+def test_routing_no_ascii_substring_false_triggers():
+    from pansearch.parsing.routing import classify, keyword_hints
+
+    assert classify("machine learning paper") == ["academic"]
+    assert classify("Google Chrome") == []
+    assert classify("Ghost in the Shell") == []
+    assert classify("Guitar Guide") == []
+    assert classify("Dawn of the Dead") == []
+    assert classify("Nova Launcher") == []
+    assert keyword_hints("Google Chrome") == []
+    assert keyword_hints("Ghost in the Shell") == []
+
+
+def test_routing_traditional_chinese_and_compound_4k():
+    from pansearch.parsing.routing import classify, keyword_hints
+
+    assert "music" in classify("周杰倫 無損")
+    assert "comic" in classify("海賊王 漫畫")
+    assert "ebook" in classify("三體 電子書")
+    assert "movie" in classify("沙丘 4KHDR")
+    # sci-hub 里的嵌套词 sci 不重复计分也不重复输出
+    hints = keyword_hints("论文 sci-hub")
+    assert "sci-hub" in hints and "sci" not in hints
+
+
+# ---------------------------------------------------------------- 分词扩充、修饰词边界、季数归一
+@pytest.mark.parametrize(
+    "raw,expected_terms,expected_subjects",
+    [
+        ("周杰伦无损", ["周杰伦", "无损"], ["周杰伦"]),
+        ("三体小说", ["三体", "小说"], ["三体", "小说"]),
+        ("海贼王漫画", ["海贼王", "漫画"], ["海贼王", "漫画"]),
+        ("沙丘电影", ["沙丘", "电影"], ["沙丘", "电影"]),
+        ("三体电视剧", ["三体", "电视剧"], ["三体", "电视剧"]),
+        ("周杰伦专辑", ["周杰伦", "专辑"], ["周杰伦", "专辑"]),
+        ("沙丘原声", ["沙丘", "原声"], ["沙丘", "原声"]),
+        ("周杰伦歌曲", ["周杰伦", "歌曲"], ["周杰伦", "歌曲"]),
+        ("沙丘4K", ["沙丘", "4k"], ["沙丘"]),
+        ("三体1080p", ["三体", "1080p"], ["三体"]),
+        ("三体2160p", ["三体", "2160p"], ["三体"]),
+        ("庆余年第二季", ["庆余年", "第二季"], ["庆余年", "第二季"]),
+        ("庆余年第2季4K", ["庆余年", "第2季", "4k"], ["庆余年", "第2季"]),
+        # 保守护栏：不拆坏短主干或非中文前置
+        ("轻小说", ["轻小说"], ["轻小说"]),
+        ("微电影", ["微电影"], ["微电影"]),
+        ("24K纯金", ["24k纯金"], ["24k纯金"]),
+    ],
+)
+def test_expanded_cjk_segmentation(raw, expected_terms, expected_subjects):
+    assert query_terms(raw) == expected_terms
+    assert subject_terms(raw) == expected_subjects
+
+
+def test_modifier_word_boundaries_in_term_present():
+    from pansearch.parsing.query import term_present
+
+    assert not term_present("沙丘 DVD 版", "dv")
+    assert term_present("沙丘 4K DV", "dv")
+    assert term_present("沙丘 4KDV", "dv")
+
+    assert not term_present("HDMI 线", "hd")
+    assert not term_present("沙丘 4K HDR", "hd")
+    assert term_present("沙丘 HD", "hd")
+
+    assert not term_present("machine learning paper", "ape")
+    assert term_present("周杰伦 APE 无损", "ape")
+
+    assert not term_present("Waves 混音插件", "wav")
+    assert term_present("周杰伦 WAV 分轨", "wav")
+
+    assert not term_present("Episode 01", "iso")
+    assert term_present("Windows 11 ISO", "iso")
+
+    # 4kHDR / 2160pHDR 连写依然命中，64k 不误命中 4k
+    assert term_present("沙丘 4kHDR 原盘", "4k")
+    assert term_present("沙丘 4kHDR 原盘", "hdr")
+    assert term_present("沙丘 2160pHDR", "2160p")
+    assert term_present("沙丘 2160pHDR", "hdr")
+    assert not term_present("64k 音频", "4k")
+
+
+@pytest.mark.parametrize(
+    "token,expected",
+    [
+        ("第一季", 1),
+        ("第二季", 2),
+        ("第两季", 2),
+        ("第2季", 2),
+        ("第02季", 2),
+        ("S02", 2),
+        ("s2", 2),
+        ("S10", 10),
+        ("第十季", 10),
+        ("第十二季", 12),
+        ("第二十三季", 23),
+        ("s0", None),
+        ("s00", None),
+        ("s02e01", None),
+        ("最终季", None),
+        ("沙丘", None),
+        ("", None),
+    ],
+)
+def test_season_number_canonicalization(token, expected):
+    from pansearch.parsing import season_number
+
+    assert season_number(token) == expected
+
+
+# ---------------------------------------------------------------- 内联查询操作符
+@pytest.mark.parametrize(
+    "raw,expected_positive",
+    [
+        ("三体", "三体"),
+        ('"三体"', "三体"),
+        ('"沙丘" 4K', "沙丘 4K"),
+        ("sci-hub", "sci-hub"),
+        ("hi-res", "hi-res"),
+        ("web-dl", "web-dl"),
+        ("C++", "C++"),
+        ("C#", "C#"),
+        ("《三体》", "《三体》"),
+        ("Re：从零开始", "Re：从零开始"),
+        ("三体 - 4K", "三体 - 4K"),
+        ('"sci-hub"', "sci-hub"),
+    ],
+)
+def test_parse_query_plain_parity(raw, expected_positive):
+    from pansearch.parsing import ParsedQuery, parse_query
+
+    pq = parse_query(raw)
+    assert isinstance(pq, ParsedQuery)
+    assert pq.raw == raw
+    assert pq.positive == expected_positive
+    assert pq.excludes == ()
+    assert pq.exact_phrases == ()
+    assert pq.include_pans == ()
+    assert pq.exclude_pans == ()
+    assert pq.required_formats == ()
+    assert pq.after_date is None
+
+
+def test_parse_query_excludes_and_quoted_phrases():
+    from pansearch.parsing import parse_query
+
+    pq = parse_query("沙丘 -沙丘鹤 -手游")
+    assert pq.positive == "沙丘"
+    assert pq.excludes == ("沙丘鹤", "手游")
+
+    pq_start = parse_query("-广告 -無損 三体")
+    assert pq_start.positive == "三体"
+    assert pq_start.excludes == ("广告", "无损")
+
+    pq_phrase = parse_query('"Machine Learning" pdf -"War Machine"')
+    assert pq_phrase.positive == "Machine Learning pdf"
+    assert pq_phrase.exact_phrases == ("machine learning",)
+    assert pq_phrase.excludes == ("war machine",)
+
+    # 未闭合引号退化为普通查询，不丢字
+    pq_unclosed = parse_query('"沙丘 4K')
+    assert pq_unclosed.positive == '"沙丘 4K'
+    assert pq_unclosed.exact_phrases == ()
+
+
+def test_parse_query_pan_fmt_and_after_operators():
+    from datetime import datetime, timezone
+
+    from pansearch.core.models import PanType
+    from pansearch.parsing import parse_query
+
+    pq = parse_query("三体 pan:baidu,quark -pan:magnet fmt:4k ext:.EPUB after:2025-06")
+    assert pq.positive == "三体"
+    assert pq.include_pans == (PanType.BAIDU, PanType.QUARK)
+    assert pq.exclude_pans == (PanType.MAGNET,)
+    assert pq.required_formats == ("4k", "epub")
+    assert pq.after_date == datetime(2025, 6, 1, tzinfo=timezone.utc)
+
+    # 中文/繁体网盘别名 + 全角冒号
+    pq_cn = parse_query("沙丘 pan：百度，誇克,阿里 -pan:磁力,迅雷 fmt:無損 after:2024")
+    assert pq_cn.positive == "沙丘"
+    assert pq_cn.include_pans == (PanType.BAIDU, PanType.QUARK, PanType.ALIYUN)
+    assert pq_cn.exclude_pans == (PanType.MAGNET, PanType.XUNLEI)
+    assert pq_cn.required_formats == ("无损",)
+    assert pq_cn.after_date == datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    # 日期精确到天；多个 after 取更严格下限
+    pq_day = parse_query("三体 after:2024-01-01 after:2025-06-15")
+    assert pq_day.after_date == datetime(2025, 6, 15, tzinfo=timezone.utc)
+
+
+def test_parse_query_invalid_operators_kept_in_positive():
+    from pansearch.parsing import parse_query
+
+    pq = parse_query("三体 pan:bogus pan:baidu,bogus -pan:bogus fmt: after:2025-13 after:2025-02-30")
+    assert pq.include_pans == ()
+    assert pq.exclude_pans == ()
+    assert pq.required_formats == ()
+    assert pq.after_date is None
+    assert pq.excludes == ()
+    assert "pan:bogus" in pq.positive
+    assert "pan:baidu,bogus" in pq.positive
+    assert "-pan:bogus" in pq.positive
+    assert "after:2025-13" in pq.positive
+    assert "after:2025-02-30" in pq.positive

@@ -211,3 +211,111 @@ def test_scheme_less_in_comment_like_text():
     assert len(hits) == 1
     assert hits[0].pwd == "abcd"
 
+
+# ---------------------------------------------------------------- 提取码抗误报与配对回归
+def test_bare_year_and_format_tags_not_captured_as_pwd():
+    """回归：(2024) / [FLAC] / [HEVC] 绝不能当提取码挂到链接上。"""
+    assert _hits("沙丘2 (2024) https://pan.quark.cn/s/abc123")[0].pwd is None
+    assert _hits("周杰伦 [FLAC] https://pan.baidu.com/s/1abcdef")[0].pwd is None
+    assert _hits("https://pan.baidu.com/s/1abcdef [FLAC]")[0].pwd is None
+    assert _hits("https://pan.quark.cn/s/abc123 (2024)")[0].pwd is None
+    assert _hits("https://pan.quark.cn/s/abc123 [HEVC]")[0].pwd is None
+
+
+def test_pwd_adjacent_to_cjk_extracted():
+    """回归："提取码:abcd复制这段内容" 里末尾 \\b 会在中文处失效。"""
+    hits = _hits("https://pan.baidu.com/s/1abcdef 提取码:abcd复制这段内容")
+    assert len(hits) == 1
+    assert hits[0].pwd == "abcd"
+
+
+def test_english_code_words_do_not_false_trigger_pwd():
+    """回归：LeetCode / VS Code / Source Code 后的数字绝不能被当提取码。"""
+    for text in (
+        "LeetCode 1024 刷题 https://pan.quark.cn/s/abc123",
+        "VS Code 2024 安装包 https://pan.quark.cn/s/abc123",
+        "Source Code 1024 https://pan.quark.cn/s/abc123",
+    ):
+        hits = _hits(text)
+        assert len(hits) == 1
+        assert hits[0].pwd is None, text
+
+
+def test_overlapping_explicit_and_bare_pwd_does_not_leak():
+    """回归："提取码(abcd)" 同时命中 PWD_RE 和 BARE_PWD_RE，旧实现会串给下一条链接。"""
+    text = (
+        "https://pan.baidu.com/s/1AAAAAAAAAAA 提取码(abcd) "
+        "另一个 https://pan.baidu.com/s/1BBBBBBBBBBB"
+    )
+    by_surl = {h.url.rsplit("/", 1)[-1]: h.pwd for h in _hits(text)}
+    assert by_surl["1AAAAAAAAAAA"] == "abcd"
+    assert by_surl["1BBBBBBBBBBB"] is None
+
+
+def test_explicit_pwd_beats_closer_bare_pwd():
+    text = "https://pan.baidu.com/s/1AAAAAAAAAAA (z9x8) 提取码: k3m9"
+    hits = _hits(text)
+    assert len(hits) == 1
+    assert hits[0].pwd == "k3m9"
+
+
+def test_bare_pwd_requires_close_right_of_link_window():
+    # 紧贴右侧（≤25 字符）有效
+    assert _hits("https://pan.quark.cn/s/abc123 (k3m9)")[0].pwd == "k3m9"
+    # 链接左侧的裸括号绝不配对（即使不是年份）
+    assert _hits("沙丘2 (k3m9) https://pan.quark.cn/s/abc123")[0].pwd is None
+    # 超过 25 字符的远距裸括号不配对
+    far = "https://pan.quark.cn/s/abc123 " + "这是一段比较长的无关说明文字内容" * 2 + " (k3m9)"
+    assert _hits(far)[0].pwd is None
+
+
+def test_magnet_and_direct_excluded_from_pwd_pairing():
+    """磁力与直链不参与提取码配对，也不会从相邻网盘链接偷走提取码。"""
+    mag = "magnet:?xt=urn:btih:0F0F45F06F13C55DF3384E4253FA6F69E99B73DF"
+    # 磁力夹在网盘链接与提取码之间时，提取码仍归网盘链接而非磁力
+    text = f"https://pan.baidu.com/s/1AAAAAAAAAAA {mag} 提取码: k3m9"
+    by_scheme = {h.url.split(":")[0]: h.pwd for h in _hits(text)}
+    assert by_scheme["magnet"] is None
+    assert by_scheme["https"] == "k3m9"
+
+    # 直链与磁力即使传入 pwd_hint 也不挂提取码
+    direct_hits = extract_from_text(
+        f"https://arxiv.org/abs/2401.00001 {mag} (k3m9)",
+        source="s", kind="forum", pwd_hint="abcd",
+    )
+    assert len(direct_hits) == 2
+    assert all(h.pwd is None for h in direct_hits)
+
+
+def test_parse_time_public_and_alias():
+    from datetime import datetime, timezone
+
+    from pansearch.parsing import parse_time
+    from pansearch.parsing.extract import _parse_time
+
+    assert _parse_time is parse_time
+    dt = parse_time("2025-06-15T12:00:00Z")
+    assert dt == datetime(2025, 6, 15, 12, 0, tzinfo=timezone.utc)
+    assert parse_time("2025-06-15") == datetime(2025, 6, 15, 0, 0)
+    assert parse_time("2025/06/15") == datetime(2025, 6, 15, 0, 0)
+    assert parse_time(dt) is dt
+    assert parse_time(None) is None
+    assert parse_time("not-a-date") is None
+
+
+def test_excerpt_traditional_simplified_parity():
+    """回归：长帖里繁体「周傑倫」必须能被简体查询「周杰伦」定位到。"""
+    trad_post = "頻道公告與置頂介紹文字 " * 15 + "周傑倫 無損音樂全集 FLAC 24bit"
+    out = excerpt(trad_post, "周杰伦", 60)
+    assert "周傑倫" in out
+    assert out.startswith("…")
+
+    simp_post = "频道公告与置顶介绍文字 " * 15 + "周杰伦 无损音乐全集 FLAC 24bit"
+    out2 = excerpt(simp_post, "周傑倫", 60)
+    assert "周杰伦" in out2
+
+    # 含 NFKC 变长字符（如多个省略号 …）时也能准确定位
+    nfkc_post = "前面有很多省略号………" * 12 + "周傑倫 精選輯"
+    out3 = excerpt(nfkc_post, "周杰伦", 40)
+    assert "周傑倫" in out3
+

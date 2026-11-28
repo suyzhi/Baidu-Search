@@ -1,9 +1,14 @@
-"""查询词规范化：主题词与画质、格式等修饰词分开处理。"""
+"""查询词规范化：主题词与画质、格式等修饰词分开处理，以及内联查询操作符解析。"""
+
+from __future__ import annotations
 
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
+
+from ..core.models import PanType
 
 # 简繁归一（可选依赖 opencc-purepy）：TG 频道里繁体标题很常见，
 # 「周杰倫」和「周杰伦」必须能互相命中。装不上就退化为不转换。
@@ -73,24 +78,30 @@ GENERIC = frozenset({
 # 兼容旧名：凡"不是主题词"的都算 MODIFIERS
 MODIFIERS = QUALIFIERS | GENERIC
 
-# 可以被剥离的通用词素：只取**长且无歧义**的通用/容器/版本词。
+# 可以被剥离的通用词素：只取**长且无歧义**的通用/容器/版本/垂类词。
 # 故意不含 hd / dv / 4k / pdf 这类两三字母缩写 —— 它们是 hdmi、dvr 等真词的前缀，
 # 剥了会把「HDMI」切成 hd+mi。
 _PEELABLE = GENERIC | {
     "全集", "完整版", "完结", "未删减", "导演剪辑版", "加长版",
     "蓝光", "原盘", "中字", "中文字幕", "字幕", "电子书", "高清", "超清",
+    "无损", "小说", "漫画", "电影", "电视剧", "专辑", "原声", "歌曲",
 }
 _MORPHEMES = tuple(sorted((m for m in _PEELABLE if len(m) >= 2), key=len, reverse=True))
+# 紧贴在中文词末尾的清晰度 / 季数尾巴（如 "沙丘4K" / "庆余年第二季" / "三体1080p"）
+_CJK_TAIL_RE = re.compile(
+    r"(?<=[\u4e00-\u9fff])(?:4k|8k|2160p|1080p|720p|第[一二两三四五六七八九十百零〇\d]+季)$",
+    re.I,
+)
 
 
 def _segment(token: str) -> list[str]:
-    """把 token 前后的通用词素剥下来：AutoCAD破解版 -> [AutoCAD, 破解版]。
+    """把 token 前后的通用词素与中文粘连后缀剥下来：
+    AutoCAD破解版 -> [AutoCAD, 破解版]，周杰伦无损 -> [周杰伦, 无损]，沙丘4K -> [沙丘, 4K]。
 
     只在两侧都能剥出**非空主干**（≥2 字符）时才剥，避免把
-    「115」「4K」「全集」这种本身就是词素的 token、以及「HDMI」这类
-    恰好以矮词素开头的真词拆坏。
+    「115」「4K」「全集」「轻小说」「HDMI」等词拆坏。
     """
-    if token in MODIFIERS:
+    if token.casefold() in MODIFIERS:
         return [token]
     lead: list[str] = []
     rest = token
@@ -113,6 +124,12 @@ def _segment(token: str) -> list[str]:
                 rest = rest[:-len(m)]
                 changed = True
                 break
+        if not changed:
+            tm = _CJK_TAIL_RE.search(rest)
+            if tm and tm.start() >= 2:
+                tail.insert(0, tm.group(0))
+                rest = rest[:tm.start()]
+                changed = True
     return [*lead, rest, *tail] if rest else [*lead, *tail]
 
 
@@ -162,7 +179,66 @@ _CATEGORIES = frozenset({
     "小说", "论文", "作品集", "素材", "素材包", "模型", "插件", "预设", "preset",
     "修复版", "最终季", "剧场版", "三部曲", "纯音乐",
 })
-_SEASON = re.compile(r"(?:第[一二三四五六七八九十百\d]+季|s\d{1,2})$")
+_SEASON = re.compile(r"(?:第[一二两三四五六七八九十百零〇\d]+季|s\d{1,2})$")
+_SEASON_CN_RE = re.compile(r"^第([一二两三四五六七八九十百零〇\d]+)季$")
+_SEASON_EN_RE = re.compile(r"^s(\d{1,2})$")
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNITS = {"十": 10, "百": 100}
+
+
+def _parse_cn_int(text: str) -> int | None:
+    if not text:
+        return None
+    if text.isdigit():
+        n = int(text)
+        return n if n > 0 else None
+    total = 0
+    current = 0
+    has_digit = False
+    last_unit = 1000
+    for ch in text:
+        if ch in _CN_DIGITS:
+            if has_digit and current != 0:
+                return None
+            current = _CN_DIGITS[ch]
+            has_digit = True
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]
+            if unit >= last_unit:
+                return None
+            if not has_digit:
+                if unit == 10:
+                    current = 1
+                else:
+                    return None
+            elif current == 0:
+                return None
+            total += current * unit
+            current = 0
+            has_digit = False
+            last_unit = unit
+        else:
+            return None
+    total += current
+    return total if total > 0 else None
+
+
+def season_number(token: str) -> int | None:
+    """把「第二季」「第2季」「S02」「s2」等季数写法归一为正整数；非季数词返回 None。"""
+    norm = normalize_text(token)
+    if not norm:
+        return None
+    m = _SEASON_EN_RE.fullmatch(norm)
+    if m:
+        n = int(m.group(1))
+        return n if n > 0 else None
+    m = _SEASON_CN_RE.fullmatch(norm)
+    if m:
+        return _parse_cn_int(m.group(1))
+    return None
 
 
 @dataclass(frozen=True)
@@ -226,9 +302,260 @@ def _term_pattern(term: str) -> re.Pattern:
     return re.compile(re.escape(term))
 
 
+@lru_cache(maxsize=256)
+def _modifier_pattern(term: str) -> re.Pattern[str]:
+    """纯 ASCII 修饰词边界正则：避免 dv→DVD、hd→HDMI、ape→paper、wav→waves、iso→episode，
+    同时保留 4kHDR / 4kDV / 2160pHDR 等常见连写。"""
+    if term in ("4k", "8k", "2160p", "1080p", "720p"):
+        return re.compile(
+            r"(?<![a-z0-9])"
+            + re.escape(term)
+            + r"(?:(?![a-z0-9+#])|(?=(?:hdr(?:10)?|dv|sdr|uhd|remux|hq)(?![a-z0-9+#])))"
+        )
+    if term == "hdr":
+        return re.compile(r"(?<![a-z0-9])(?:4k|8k|2160p|1080p)?hdr(?:10\+?)?(?![a-z0-9+#])")
+    if term == "hdr10":
+        return re.compile(r"(?<![a-z0-9])(?:4k|8k|2160p|1080p)?hdr10(?![a-z0-9#])")
+    if term == "dv":
+        return re.compile(r"(?<![a-z0-9])(?:4k|8k|2160p|1080p)?dv(?![a-z0-9+#])")
+    return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9+#])")
+
+
 def term_present(text: str, term: str) -> bool:
     text = matching_text(text)
     term = normalize_text(term)
+    if not term:
+        return False
     if term in MODIFIERS:
+        if term.isascii():
+            return bool(_modifier_pattern(term).search(text))
         return term in text
-    return bool(term and _term_pattern(term).search(text))
+    return bool(_term_pattern(term).search(text))
+
+
+# ---- 内联查询操作符（-exclude / "exact phrase" / pan: / -pan: / fmt: / ext: / after:）----
+_PAN_ALIASES: dict[str, PanType] = {
+    "baidu": PanType.BAIDU,
+    "quark": PanType.QUARK,
+    "aliyun": PanType.ALIYUN,
+    "xunlei": PanType.XUNLEI,
+    "tianyi": PanType.TIANYI,
+    "uc": PanType.UC,
+    "123": PanType.P123,
+    "115": PanType.P115,
+    "pikpak": PanType.PIKPAK,
+    "magnet": PanType.MAGNET,
+    "direct": PanType.DIRECT,
+    # 常用简写与中文别名（全部简体小写）
+    "bd": PanType.BAIDU,
+    "百度": PanType.BAIDU,
+    "百度网盘": PanType.BAIDU,
+    "度盘": PanType.BAIDU,
+    "qk": PanType.QUARK,
+    "夸克": PanType.QUARK,
+    "夸克网盘": PanType.QUARK,
+    "ali": PanType.ALIYUN,
+    "alipan": PanType.ALIYUN,
+    "阿里": PanType.ALIYUN,
+    "阿里云": PanType.ALIYUN,
+    "阿里云盘": PanType.ALIYUN,
+    "xl": PanType.XUNLEI,
+    "迅雷": PanType.XUNLEI,
+    "迅雷云盘": PanType.XUNLEI,
+    "迅雷网盘": PanType.XUNLEI,
+    "189": PanType.TIANYI,
+    "天翼": PanType.TIANYI,
+    "天翼云": PanType.TIANYI,
+    "天翼云盘": PanType.TIANYI,
+    "uc网盘": PanType.UC,
+    "123pan": PanType.P123,
+    "p123": PanType.P123,
+    "123网盘": PanType.P123,
+    "123云盘": PanType.P123,
+    "115pan": PanType.P115,
+    "p115": PanType.P115,
+    "115网盘": PanType.P115,
+    "bt": PanType.MAGNET,
+    "磁力": PanType.MAGNET,
+    "磁力链接": PanType.MAGNET,
+    "直链": PanType.DIRECT,
+    "直链资源": PanType.DIRECT,
+}
+
+# 按空白切分，同时完整保留独立的 "..." / -"..." 引号短语；保证所有非空白字符无一遗漏
+_QUERY_TOKEN_RE = re.compile(r'(?<!\S)(?:(?:-"[^"]*"|"[^"]*")(?=\s|$)|\S+)')
+_OP_RE = re.compile(r"^(-?)(pan|fmt|ext|after)[:：](.*)$", re.I)
+_AFTER_DATE_RE = re.compile(r"^(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?$")
+_PHRASE_WORD_SPLIT = re.compile(r"[\s,，、/|·:：;；]+")
+_EXCLUDE_STRIP = ",，、;；!！?？.。()（）[]【】{}｛｝<>《》〈〉「」『』\"'“”‘’"
+
+
+@dataclass(frozen=True)
+class ParsedQuery:
+    raw: str
+    positive: str
+    excludes: tuple[str, ...] = ()
+    exact_phrases: tuple[str, ...] = ()
+    include_pans: tuple[PanType, ...] = ()
+    exclude_pans: tuple[PanType, ...] = ()
+    required_formats: tuple[str, ...] = ()
+    after_date: datetime | None = None
+
+
+def _parse_pan_list(val: str) -> list[PanType] | None:
+    if not val:
+        return None
+    parts = [p.strip() for p in re.split(r"[,，、]", val)]
+    if not parts or any(not p for p in parts):
+        return None
+    resolved: list[PanType] = []
+    for p in parts:
+        pan = _PAN_ALIASES.get(normalize_text(p))
+        if pan is None:
+            return None
+        if pan not in resolved:
+            resolved.append(pan)
+    return resolved
+
+
+def _parse_format_list(val: str) -> list[str] | None:
+    if not val:
+        return None
+    parts = [p.strip() for p in re.split(r"[,，、]", val)]
+    if not parts or any(not p for p in parts):
+        return None
+    resolved: list[str] = []
+    for p in parts:
+        norm = normalize_text(p).lstrip(".")
+        if not norm or not any(ch.isalnum() for ch in norm):
+            return None
+        if norm not in resolved:
+            resolved.append(norm)
+    return resolved
+
+
+def _parse_after_date(val: str) -> datetime | None:
+    m = _AFTER_DATE_RE.fullmatch(val.strip())
+    if not m:
+        return None
+    year = int(m.group(1))
+    month = int(m.group(2)) if m.group(2) is not None else 1
+    day = int(m.group(3)) if m.group(3) is not None else 1
+    if not (1900 <= year <= 2100):
+        return None
+    try:
+        return datetime(year, month, day, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _append_unique(items: list, value) -> None:
+    if value not in items:
+        items.append(value)
+
+
+@lru_cache(maxsize=4096)
+def parse_query(raw: str) -> ParsedQuery:
+    """解析内联搜索操作符，同时保持全部普通查询 100% 向后兼容。
+
+    支持：
+      -term            排除词（仅在串首或空白后触发，sci-hub / hi-res / web-dl 不受影响）
+      -"exact phrase"  排除短语
+      "exact phrase"   精确短语（仅当包含 ≥2 个词时保留约束；单词 "三体" 自动去引号进入 positive）
+      pan:baidu,quark  限定网盘（支持 百度/夸克/阿里/迅雷/磁力 等别名；含无效网盘名时保留原文）
+      -pan:magnet      排除网盘
+      fmt:4k / ext:epub 限定格式/画质/扩展名
+      after:YYYY[-MM[-DD]]  UTC 时间下限
+    """
+    raw_str = "" if raw is None else str(raw)
+    cleaned = _INVISIBLE_RE.sub("", raw_str).strip()
+    if not cleaned:
+        return ParsedQuery(raw=raw_str, positive="")
+
+    pos_tokens: list[str] = []
+    excludes: list[str] = []
+    exact_phrases: list[str] = []
+    include_pans: list[PanType] = []
+    exclude_pans: list[PanType] = []
+    required_formats: list[str] = []
+    after_date: datetime | None = None
+
+    for m in _QUERY_TOKEN_RE.finditer(cleaned):
+        tok = m.group(0)
+
+        # -"excluded phrase"
+        if tok.startswith('-"') and tok.endswith('"') and len(tok) >= 3:
+            inner = tok[2:-1].strip()
+            norm = " ".join(normalize_text(inner).split())
+            if norm and any(ch.isalnum() for ch in norm):
+                _append_unique(excludes, norm)
+            continue
+
+        # "exact phrase" vs single-word pasted "三体"
+        if tok.startswith('"') and tok.endswith('"') and len(tok) >= 2:
+            inner = tok[1:-1].strip()
+            if not inner:
+                continue
+            words = [w for w in _PHRASE_WORD_SPLIT.split(inner) if w and any(ch.isalnum() for ch in w)]
+            if len(words) >= 2:
+                norm = " ".join(normalize_text(inner).split())
+                if norm:
+                    _append_unique(exact_phrases, norm)
+            pos_tokens.append(inner)
+            continue
+
+        # pan: / -pan: / fmt: / ext: / after:
+        op_m = _OP_RE.fullmatch(tok)
+        if op_m:
+            neg = bool(op_m.group(1))
+            op = op_m.group(2).lower()
+            val = op_m.group(3).strip()
+            if op == "pan":
+                pans = _parse_pan_list(val)
+                if pans:
+                    target = exclude_pans if neg else include_pans
+                    for pan in pans:
+                        _append_unique(target, pan)
+                    continue
+                pos_tokens.append(tok)
+                continue
+            if op in ("fmt", "ext") and not neg:
+                fmts = _parse_format_list(val)
+                if fmts:
+                    for fmt in fmts:
+                        _append_unique(required_formats, fmt)
+                    continue
+                pos_tokens.append(tok)
+                continue
+            if op == "after" and not neg:
+                dt = _parse_after_date(val)
+                if dt is not None:
+                    after_date = dt if after_date is None else max(after_date, dt)
+                    continue
+                pos_tokens.append(tok)
+                continue
+            pos_tokens.append(tok)
+            continue
+
+        # -term（此时已保证位于串首或空白之后）
+        if tok.startswith("-") and len(tok) > 1:
+            candidate = tok[1:].strip(_EXCLUDE_STRIP)
+            norm = normalize_text(candidate)
+            if norm and any(ch.isalnum() for ch in norm):
+                _append_unique(excludes, norm)
+                continue
+            pos_tokens.append(tok)
+            continue
+
+        pos_tokens.append(tok)
+
+    return ParsedQuery(
+        raw=raw_str,
+        positive=" ".join(pos_tokens),
+        excludes=tuple(excludes),
+        exact_phrases=tuple(exact_phrases),
+        include_pans=tuple(include_pans),
+        exclude_pans=tuple(exclude_pans),
+        required_formats=tuple(required_formats),
+        after_date=after_date,
+    )
