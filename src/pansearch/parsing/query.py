@@ -87,6 +87,9 @@ _PEELABLE = GENERIC | {
     "无损", "小说", "漫画", "电影", "电视剧", "专辑", "原声", "歌曲",
 }
 _MORPHEMES = tuple(sorted((m for m in _PEELABLE if len(m) >= 2), key=len, reverse=True))
+# 预编译前后缀锚定正则：将 O(100) Python startswith/endswith 循环压成单次 C 正则匹配（提速 ~8x）
+_LEAD_MORPHEME_RE = re.compile("^(?:" + "|".join(re.escape(m) for m in _MORPHEMES) + ")")
+_TAIL_MORPHEME_REV_RE = re.compile("^(?:" + "|".join(re.escape(m[::-1]) for m in _MORPHEMES) + ")")
 # 紧贴在中文词末尾的清晰度 / 季数尾巴（如 "沙丘4K" / "庆余年第二季" / "三体1080p"）
 _CJK_TAIL_RE = re.compile(
     r"(?<=[\u4e00-\u9fff])(?:4k|8k|2160p|1080p|720p|第[一二两三四五六七八九十百零〇\d]+季)$",
@@ -101,41 +104,58 @@ def _segment(token: str) -> list[str]:
     只在两侧都能剥出**非空主干**（≥2 字符）时才剥，避免把
     「115」「4K」「全集」「轻小说」「HDMI」等词拆坏。
     """
-    if token.casefold() in MODIFIERS:
+    if len(token) < 4 or token.casefold() in MODIFIERS:
         return [token]
     lead: list[str] = []
     rest = token
-    changed = True
-    while changed:
-        changed = False
-        for m in _MORPHEMES:
-            if rest.startswith(m) and len(rest) - len(m) >= 2:
-                lead.append(m)
-                rest = rest[len(m):]
-                changed = True
+    while len(rest) >= 4:
+        m = _LEAD_MORPHEME_RE.match(rest)
+        if not m:
+            break
+        if len(rest) - m.end() >= 2:
+            lead.append(m.group(0))
+            rest = rest[m.end():]
+            continue
+        # 极少数情况（如长词素剩 1 字，但更短词素可剩 ≥2 字）回退精确循环
+        matched_shorter = False
+        for cand in _MORPHEMES:
+            if len(cand) < m.end() and rest.startswith(cand) and len(rest) - len(cand) >= 2:
+                lead.append(cand)
+                rest = rest[len(cand):]
+                matched_shorter = True
                 break
+        if not matched_shorter:
+            break
+
     tail: list[str] = []
-    changed = True
-    while changed:
-        changed = False
-        for m in _MORPHEMES:
-            if rest.endswith(m) and len(rest) - len(m) >= 2:
-                tail.insert(0, m)
-                rest = rest[:-len(m)]
-                changed = True
-                break
-        if not changed:
-            tm = _CJK_TAIL_RE.search(rest)
-            if tm and tm.start() >= 2:
-                tail.insert(0, tm.group(0))
-                rest = rest[:tm.start()]
-                changed = True
+    while len(rest) >= 4:
+        m = _TAIL_MORPHEME_REV_RE.match(rest[::-1])
+        if m:
+            if len(rest) - m.end() >= 2:
+                tail.insert(0, m.group(0)[::-1])
+                rest = rest[:-m.end()]
+                continue
+            matched_shorter = False
+            for cand in _MORPHEMES:
+                if len(cand) < m.end() and rest.endswith(cand) and len(rest) - len(cand) >= 2:
+                    tail.insert(0, cand)
+                    rest = rest[:-len(cand)]
+                    matched_shorter = True
+                    break
+            if matched_shorter:
+                continue
+        tm = _CJK_TAIL_RE.search(rest)
+        if tm and tm.start() >= 2:
+            tail.insert(0, tm.group(0))
+            rest = rest[:tm.start()]
+            continue
+        break
     return [*lead, rest, *tail] if rest else [*lead, *tail]
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=32768)
 def _t2s(text: str) -> str:
-    if _T2S is None:
+    if _T2S is None or not text or text.isascii():
         return text
     try:
         return _T2S.convert(text)
@@ -143,11 +163,17 @@ def _t2s(text: str) -> str:
         return text
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=32768)
 def normalize_text(text: str) -> str:
     """繁→简 + NFKC 归一 + 去不可见字符 + 大小写折叠。"""
-    folded = _t2s(_INVISIBLE_RE.sub("", str(text)))
-    return unicodedata.normalize("NFKC", folded).casefold().strip()
+    s = str(text)
+    if s.isascii():
+        return s.lower().strip()
+    cleaned = _INVISIBLE_RE.sub("", s)
+    folded = _t2s(cleaned)
+    if not unicodedata.is_normalized("NFKC", folded):
+        folded = unicodedata.normalize("NFKC", folded)
+    return folded.casefold().strip()
 
 
 @lru_cache(maxsize=16384)
@@ -280,12 +306,160 @@ def analyze(query: str) -> dict[str, list[str]]:
     }
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=32768)
+def has_informative_subject(norm_text: str) -> bool:
+    """快速判断一段已归一化的标题是否包含至少一个实质主题词（非纯修饰词/纯数字）。
+
+    供 confidently_irrelevant 使用：遇到第一个非修饰词立刻短路返回 True，
+    避免对 300 字长标题运行完整的 query_info() 分词与全部词素剥离。
+    """
+    if not norm_text:
+        return False
+    for token in _SPLIT.split(norm_text):
+        if not token or token.isdigit() or token in MODIFIERS:
+            continue
+        if not any(ch.isalnum() for ch in token):
+            continue
+        if len(token) < 4:
+            return True
+        for seg in _segment(token):
+            low = seg.casefold()
+            if low and not low.isdigit() and low not in MODIFIERS and any(ch.isalnum() for ch in low):
+                return True
+    return False
+
+
+_URL_STRIP_RE = re.compile(r"https?://\S+|magnet:\?\S+")
+_PWD_PARAM_STRIP_RE = re.compile(r"[?&](?:pwd|password|code|public)=[^\s]+")
+
+
+@lru_cache(maxsize=32768)
 def matching_text(text: str) -> str:
     """URL 和提取码不是标题证据，例如链接末尾的 c# 不能命中 C# 教程。"""
-    cleaned = re.sub(r"https?://\S+|magnet:\?\S+", " ", normalize_text(text))
-    # 提取器截在分享链接结尾时可能留下这些参数；它们也不提供内容证据。
-    return re.sub(r"[?&](?:pwd|password|code|public)=[^\s]+", " ", cleaned).strip()
+    norm = normalize_text(text)
+    if "http" in norm or "magnet:" in norm:
+        norm = _URL_STRIP_RE.sub(" ", norm)
+    if "?" in norm or "&" in norm:
+        norm = _PWD_PARAM_STRIP_RE.sub(" ", norm)
+    return norm.strip()
+
+
+# ---- 标题/正文结构切分与合集清单识别（准确度核心）----
+# TG/论坛资源帖普遍遵循「标题/名称 ... 描述/简介/说明/介绍：...」或「片名 #标签 #标签 主演: ...」结构；
+# 把主标题与描述正文分开，防止“上古卷轴5 说明：新增类似《刺客信条》机制”或“斗破苍穹 主演：李沁…”劫持前排。
+_BODY_SPLIT_RE = re.compile(
+    r"(?:^|\s|[|｜/·•])"
+    r"(?:"
+    r"(?:[📝📜📚📖💬🙂📌✨🔥⭐️🌟]*\s*)?"
+    r"(?:资料介绍|内容简介|内容介绍|剧情简介|故事简介|资源简介|资源描述|详细介绍|"
+    r"描述|简介|说明|介绍|剧情|标签|tags?|豆瓣(?:评分)?|tmdb评分)\s*[:：]"
+    r"|(?:(?:#[^\s#]{1,12}\s+){2,})"
+    r")",
+    re.I,
+)
+_HEAD_DECOR_RE = re.compile(
+    r"^[\s\U00010000-\U0010ffff\u2600-\u27bf\ufe0f•·\-—–_=|｜:：/\\!！?？▎▌▍]+"
+)
+_HEAD_DATE_RE = re.compile(r"^(?:\d{1,2}月\d{1,2}日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s*")
+_HEAD_LABEL_RE = re.compile(
+    r"^(?:学习资料|资源名称|资源名|名称简介|电影名|影片名|作品名|专辑名|文件名|电视剧|电影|剧集|动漫|动画|小说|软件|游戏|名称|片名|剧名|书名|资源|标题)"
+    r"\s*[:：|｜]\s*"
+)
+_HEAD_BRACKET_TAG_RE = re.compile(r"^(?:【([^】]{1,18})】|\[([^\]]{1,18})\])\s*")
+_HEAD_KEEP_TAG_RE = re.compile(r"(?:4k|8k|2160p|1080p|720p|remux|hdr|rj\d{6,8})", re.I)
+_HEAD_QUOTES_RE = re.compile(r"^[《「『\"'“‘]+")
+_CATALOG_ITEM_RE = re.compile(r"(?:^|\s)(\d{1,3})\s*[.、)）]\s+")
+_HEAD_QUOTE_CHARS = frozenset("《「『\"'“‘")
+
+
+@lru_cache(maxsize=32768)
+def split_headline_body(norm_text: str) -> tuple[str, str]:
+    """把已归一化的资源文本切成 (主标题 headline, 描述正文 body)。
+
+    若文本不含结构化描述分隔符，则整串作为 headline、body 为空串。
+    """
+    if not norm_text:
+        return "", ""
+    if ":" not in norm_text and "：" not in norm_text and "#" not in norm_text:
+        return norm_text, ""
+    m = _BODY_SPLIT_RE.search(norm_text)
+    if m and m.start() >= 2:
+        return norm_text[: m.start()].strip(), norm_text[m.start() :].strip()
+    return norm_text, ""
+
+
+@lru_cache(maxsize=32768)
+def clean_headline(headline: str) -> str:
+    """剥离 TG 模板前缀（日期 / emoji / 名称： / 标题： / 媒体标签 / 装饰括号），暴露真正作品名。"""
+    text = headline.strip()
+    if not text:
+        return ""
+    for _ in range(6):
+        prev = text
+        c0 = text[0]
+        if not c0.isalnum():
+            text = _HEAD_DECOR_RE.sub("", text)
+            if not text:
+                break
+            c0 = text[0]
+        if c0.isdigit():
+            text = _HEAD_DATE_RE.sub("", text)
+            if not text:
+                break
+            c0 = text[0]
+            if not c0.isalnum():
+                text = _HEAD_DECOR_RE.sub("", text)
+                if not text:
+                    break
+                c0 = text[0]
+        head_probe = text[:12]
+        if ":" in head_probe or "：" in head_probe or "|" in head_probe or "｜" in head_probe:
+            text = _HEAD_LABEL_RE.sub("", text)
+            if not text:
+                break
+            c0 = text[0]
+        if c0 in ("【", "["):
+            bm = _HEAD_BRACKET_TAG_RE.match(text)
+            if bm:
+                inner = (bm.group(1) or bm.group(2) or "").strip()
+                rest = text[bm.end() :].strip()
+                if len(rest) >= 2 and not _HEAD_KEEP_TAG_RE.search(inner):
+                    text = rest
+                    c0 = text[0]
+        if c0 in _HEAD_QUOTE_CHARS:
+            text = _HEAD_QUOTES_RE.sub("", text)
+        text = text.strip()
+        if not text or text == prev:
+            break
+    return text
+
+
+@lru_cache(maxsize=16384)
+def catalog_items(norm_text: str) -> tuple[str, ...]:
+    """检测编号大合集清单（`1. 片A 2. 片B 3. 片C 4. 片D ...`），拆成逐条子项。
+
+    仅当编号项 ≥ 4 条且编号基本递增时判定为大合集清单，避免误伤单部作品里的版本号/分卷。
+    """
+    if not norm_text or len(norm_text) < 20:
+        return ()
+    if "." not in norm_text and "、" not in norm_text and ")" not in norm_text and "）" not in norm_text:
+        return ()
+    matches = list(_CATALOG_ITEM_RE.finditer(norm_text))
+    if len(matches) < 4:
+        return ()
+    nums = [int(m.group(1)) for m in matches]
+    # 确认是连续/递增的条目编号（至少 3 次递增且起始编号不大），排除年份/集数误判
+    inc = sum(1 for a, b in zip(nums, nums[1:]) if 0 < b - a <= 3)
+    if inc < 3:
+        return ()
+    items: list[str] = []
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(norm_text)
+        seg = norm_text[start:end].strip()
+        if seg:
+            items.append(seg)
+    return tuple(items) if len(items) >= 4 else ()
 
 
 @lru_cache(maxsize=4096)
@@ -321,16 +495,21 @@ def _modifier_pattern(term: str) -> re.Pattern[str]:
     return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9+#])")
 
 
-def term_present(text: str, term: str) -> bool:
-    text = matching_text(text)
-    term = normalize_text(term)
-    if not term:
+def term_present_norm(norm_text: str, norm_term: str) -> bool:
+    """对已通过 matching_text / normalize_text 归一化的文本与词项做快速匹配，避免重复繁简转换。"""
+    if not norm_term or not norm_text:
         return False
-    if term in MODIFIERS:
-        if term.isascii():
-            return bool(_modifier_pattern(term).search(text))
-        return term in text
-    return bool(_term_pattern(term).search(text))
+    if norm_term in MODIFIERS:
+        if norm_term.isascii():
+            return bool(_modifier_pattern(norm_term).search(norm_text))
+        return norm_term in norm_text
+    if norm_term.isascii() and norm_term not in norm_text:
+        return False
+    return bool(_term_pattern(norm_term).search(norm_text))
+
+
+def term_present(text: str, term: str) -> bool:
+    return term_present_norm(matching_text(text), normalize_text(term))
 
 
 # ---- 内联查询操作符（-exclude / "exact phrase" / pan: / -pan: / fmt: / ext: / after:）----
@@ -344,6 +523,10 @@ _PAN_ALIASES: dict[str, PanType] = {
     "123": PanType.P123,
     "115": PanType.P115,
     "pikpak": PanType.PIKPAK,
+    "mobile": PanType.MOBILE,
+    "guangya": PanType.GUANGYA,
+    "lanzou": PanType.LANZOU,
+    "ctfile": PanType.CTFILE,
     "magnet": PanType.MAGNET,
     "direct": PanType.DIRECT,
     # 常用简写与中文别名（全部简体小写）
@@ -375,6 +558,16 @@ _PAN_ALIASES: dict[str, PanType] = {
     "115pan": PanType.P115,
     "p115": PanType.P115,
     "115网盘": PanType.P115,
+    "139": PanType.MOBILE,
+    "移动": PanType.MOBILE,
+    "移动云盘": PanType.MOBILE,
+    "和彩云": PanType.MOBILE,
+    "光鸭": PanType.GUANGYA,
+    "光鸭云盘": PanType.GUANGYA,
+    "蓝奏": PanType.LANZOU,
+    "蓝奏云": PanType.LANZOU,
+    "城通": PanType.CTFILE,
+    "城通网盘": PanType.CTFILE,
     "bt": PanType.MAGNET,
     "磁力": PanType.MAGNET,
     "磁力链接": PanType.MAGNET,

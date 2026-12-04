@@ -509,3 +509,75 @@ howie_weekly
 liyuans
 milkice_portal
 zaihuanews
+
+# ---- 由 pansearch channels harvest 自动采收（已做价值校验）----
+# 垂直领域: academic（4 个）
+NLPfW
+kt_database
+mathematics_and_its_applications
+thesoc
+# 垂直领域: anime（3 个）
+LDZyD
+XHGame
+dongman
+# 垂直领域: asmr（1 个）
+eroBanXia
+# 垂直领域: course（2 个）
+GFGWJ
+HostlocPro
+# 垂直领域: design（2 个）
+SWNBNB96
+ednovas2
+# 垂直领域: ebook（3 个）
+DataScienceArchive
+EnglishStudi0
+laborpower
+# 垂直领域: game（10 个）
+GooglePlayPublic
+NsSwitchGame
+bin565656
+mfjdpd
+onelazyfish
+rocchl
+steampj
+wygjmeng
+youxibanyunenen
+zhiyuanfxs
+# 垂直领域: general（3 个）
+aliyundrive_backup
+dpixel
+fuck_coolapk
+# 垂直领域: movie（8 个）
+CXQKB
+Panzi88com
+PikPakShareChannel
+clouddriveresources
+domandianying
+moviebyg
+movieweekend
+ysh365
+# 垂直领域: music（1 个）
+FeakGeek
+# 垂直领域: software（22 个）
+FY666i
+Grasscutter_CN
+GroupHub
+Legolimens
+LinghaoCh
+MATLAB_tips
+MRHXPJGG
+MlgmXyysd_bibilailai
+NewlearnerChannel
+QQZYDAPP
+aigc1024
+awavenueadsrule
+bzapps
+gebaopiCloud
+pikpak_share
+shudong111
+shukerxiaoxi
+shumopc1
+technical_with_love
+ys_tvb
+yuteaching
+yxzbp

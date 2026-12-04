@@ -597,3 +597,88 @@ async def test_crawler_bottom_backoff_valuable_and_zero_link_throttle(tmp_path, 
         spy2 = _SpyCrawler(index=idx, pages_delay=0)
         await spy2.crawl(["chatty"], pages=1)
         assert requested == ["chatty"]
+
+
+def test_upsert_on_conflict_zero_fts_orphans_and_optimize(tmp_path):
+    """回归：重复 upsert 同一 (channel, msg_id) 不能在 FTS5 产生幽灵行，且 optimize_fts/pool 工作正常。"""
+    from pansearch.index.store import acquire_readonly, close_readonly_pool, release_readonly
+
+    db = tmp_path / "fts_health.sqlite3"
+    with TgIndex(db) as idx:
+        msg1 = TgMessage("ch", 1, "2026-01-01T00:00:00Z", "沙丘 4K 第一版",
+                         [{"url": "https://pan.quark.cn/s/aaaa1111", "pwd": None}])
+        msg2 = TgMessage("ch", 1, "2026-01-02T00:00:00Z", "沙丘 4K 更新版",
+                         [{"url": "https://pan.quark.cn/s/aaaa1111", "pwd": None}])
+        idx.upsert([msg1])
+        idx.upsert([msg2])
+        idx.upsert([msg2])
+
+        h = idx.fts_health()
+        assert h["total_docs"] == 1
+        assert h["fts_docs"] == 1
+        assert h["orphan_docs"] == 0
+
+        res = idx.optimize_fts(rebuild=True)
+        assert res["after"]["orphan_docs"] == 0
+        assert res["after"]["segments"] <= 1
+
+    # 只读连接池复用 + 清理
+    ro, ident = acquire_readonly(db)
+    try:
+        rows = ro.search("沙丘 4K", limit=10)
+        assert len(rows) == 1 and "更新版" in rows[0]["text"]
+    finally:
+        release_readonly(ro, ident)
+    ro2, ident2 = acquire_readonly(db)
+    assert ro2 is ro, "只读连接池应复用刚归还的连接"
+    release_readonly(ro2, ident2)
+    close_readonly_pool()
+
+
+def test_rows_to_hits_cjk_compilation_and_bilingual_body_isolation():
+    """多链接中文合集帖中的纯英文无关条目被隔离；单链英标+中正文保留全文上下文。"""
+    from pansearch.index.parser import rows_to_hits
+
+    # 1. 多链接中文合集帖：跳过纯英文无关兄弟条目 Raised.by.Wolves
+    comp_row = {
+        "channel": "games",
+        "msg_id": 10,
+        "posted_at": "2026-01-01T00:00:00Z",
+        "text": (
+            "刺客信条：英灵殿 豪华中文版 https://pan.quark.cn/s/valhalla01 "
+            "Raised.by.Wolves.S01.1080p https://pan.quark.cn/s/wolves0002"
+        ),
+        "links": [
+            {"url": "https://pan.quark.cn/s/valhalla01", "pwd": None},
+            {"url": "https://pan.quark.cn/s/wolves0002", "pwd": None},
+        ],
+    }
+    hits = rows_to_hits([comp_row], "刺客信条 英灵殿")
+    assert [h.url for h in hits] == ["https://pan.quark.cn/s/valhalla01"]
+
+    # 2. 单链接「纯英文短标题 + URL + 中文正文」：回退保留中文正文，防止被误当作纯英文译名豁免
+    blog_row = {
+        "channel": "nlp",
+        "msg_id": 20,
+        "posted_at": "2026-01-01T00:00:00Z",
+        "text": "Bayesian GAN https://arxiv.org/abs/1705.09558 本文介绍后验分布的采样方法。",
+        "links": [{"url": "https://arxiv.org/abs/1705.09558", "pwd": None}],
+    }
+    hits2 = rows_to_hits([blog_row], "鼓组 采样 合集")
+    assert len(hits2) == 1
+    assert "采样" in (hits2[0].title or "")
+
+
+def test_verify_cache_get_many_batch_lookup(tmp_path):
+    """VerifyCache.get_many 批量查询与逐条 get 结果完全一致。"""
+    from pansearch.core.models import Status, VerifyResult
+    from pansearch.verify.cache import VerifyCache
+
+    with VerifyCache(tmp_path / "vcache.sqlite3") as vc:
+        vc.put("k1", VerifyResult(status=Status.ALIVE, method="quark"))
+        vc.put("k2", VerifyResult(status=Status.DEAD, method="baidu"), pwd="abcd")
+        batch = vc.get_many([("k1", None), ("k2", "abcd"), ("missing", None), ("k1", None)])
+        assert set(batch) == {("k1", None), ("k2", "abcd")}
+        assert batch[("k1", None)].status is Status.ALIVE
+        assert batch[("k2", "abcd")].status is Status.DEAD
+        assert vc.get_many([]) == {}

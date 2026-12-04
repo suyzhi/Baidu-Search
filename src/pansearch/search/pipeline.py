@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
@@ -39,6 +40,15 @@ from .filters import (
 from .score import confidently_irrelevant, score_all, sort_resources
 
 UA = DEFAULT_UA
+# 复用系统根证书 SSLContext，避免每次 search() 重建 httpx.AsyncClient 耗时 30~45ms 重新加载证书库
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 _STATUS_RANK = {"ok": 0, "empty": 1, "degraded": 2, "timeout": 3, "error": 4}
 
@@ -403,8 +413,17 @@ def _prepare(
         resources = kept
     else:
         outcome.excluded_pruned = 0
-    for res in resources:
-        res.queries = list(dict.fromkeys([*res.queries, *equivalents]))
+    if len(equivalents) == 1:
+        eq0 = equivalents[0]
+        for res in resources:
+            rq = res.queries
+            if not rq:
+                res.__dict__["queries"] = [eq0]
+            elif eq0 not in rq:
+                rq.append(eq0)
+    else:
+        for res in resources:
+            res.__dict__["queries"] = list(dict.fromkeys([*res.queries, *equivalents]))
     score_all(resources, score_kw)
     if alive_only:
         kept = [r for r in resources if not confidently_irrelevant(r, score_kw)]
@@ -437,8 +456,17 @@ def _early_candidates(
         resources = [r for r in resources if r.pan_type not in excluded_pans]
     if _has_query_constraints(pq):
         resources = [r for r in resources if _matches_query_constraints(r, pq)]
-    for res in resources:
-        res.queries = list(dict.fromkeys([*res.queries, *equivalents]))
+    if len(equivalents) == 1:
+        eq0 = equivalents[0]
+        for res in resources:
+            rq = res.queries
+            if not rq:
+                res.__dict__["queries"] = [eq0]
+            elif eq0 not in rq:
+                rq.append(eq0)
+    else:
+        for res in resources:
+            res.__dict__["queries"] = list(dict.fromkeys([*res.queries, *equivalents]))
     score_all(resources, score_kw)
     picked = [r for r in resources if r.relevance >= EARLY_VERIFY_MIN_RELEVANCE]
     picked.sort(key=lambda r: (-r.relevance, -r.score))
@@ -451,19 +479,25 @@ def _finish(
     strict: bool,
     *,
     parsed: ParsedQuery | None = None,
+    rescore: bool = True,
 ) -> None:
     pq = parsed if parsed is not None else parse_query(outcome.keyword)
     score_kw = pq.positive or outcome.keyword
     resources = outcome.resources
-    if _has_query_constraints(pq):
-        kept = [r for r in resources if _matches_query_constraints(r, pq)]
-        outcome.excluded_pruned += len(resources) - len(kept)
-        resources = kept
-    resources = sort_resources(score_all(resources, score_kw))
-    if alive_only:
-        kept = [r for r in resources if not confidently_irrelevant(r, score_kw)]
-        outcome.irrelevant_pruned += len(resources) - len(kept)
-        resources, outcome.pruned = prune(kept, strict=strict)
+    if rescore:
+        if _has_query_constraints(pq):
+            kept = [r for r in resources if _matches_query_constraints(r, pq)]
+            outcome.excluded_pruned += len(resources) - len(kept)
+            resources = kept
+        resources = sort_resources(score_all(resources, score_kw))
+        if alive_only:
+            kept = [r for r in resources if not confidently_irrelevant(r, score_kw)]
+            outcome.irrelevant_pruned += len(resources) - len(kept)
+            resources, outcome.pruned = prune(kept, strict=strict)
+    else:
+        resources = sort_resources(resources)
+        if alive_only:
+            resources, outcome.pruned = prune(resources, strict=strict)
     outcome.resources = resources
 
 
@@ -542,6 +576,7 @@ async def search(
                 timeout=httpx.Timeout(30.0, connect=10.0),
                 follow_redirects=True,
                 http2=True,
+                verify=_default_ssl_context(),
                 headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
             )
         )
@@ -584,7 +619,20 @@ async def search(
             for task in asyncio.as_completed(jobs):
                 number, query, is_relaxed, (got, errs, rep) = await task
                 completed[number] = [
-                    h.model_copy(update={"relaxed": is_relaxed, "query": query}) for h in got
+                    RawHit.fast_construct(
+                        source=h.source,
+                        kind=h.kind,
+                        url=h.url,
+                        pwd=h.pwd,
+                        title=h.title,
+                        size=h.size,
+                        shared_at=h.shared_at,
+                        origin=h.origin,
+                        relaxed=is_relaxed,
+                        query=query,
+                        rank=h.rank,
+                    )
+                    for h in got
                 ]
                 for name, err in errs.items():
                     outcome.errors.setdefault(name, err)
@@ -661,7 +709,9 @@ async def search(
         )
 
     final_start = time.monotonic()
-    await asyncio.to_thread(_finish, outcome, alive_only, strict, parsed=parsed)
+    await asyncio.to_thread(
+        _finish, outcome, alive_only, strict, parsed=parsed, rescore=bool(do_verify)
+    )
     resources = outcome.resources
     outcome.timings["rank"] = time.monotonic() - final_start
     outcome.timings["total"] = time.monotonic() - started

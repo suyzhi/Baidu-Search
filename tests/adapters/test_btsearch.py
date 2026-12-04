@@ -127,8 +127,12 @@ async def test_btsearch_detail_page_applies_relevance_gate_and_cfg_float():
 # ---------------------------------------------------------------- 垂直路由
 def test_select_sites_follows_verticals():
     a = make_adapter()
-    # 音源（audio-tool）只打 nyaa；动画两个站都打；设计类查询一个都不打（避免白跑）
-    assert [s["name"] for s in a.select_sites("Omnisphere")] == ["nyaa"]
+    # 音源（audio-tool）命中 nyaa + 三个全领域磁力聚合源；ASMR 命中含音声的站；设计类查询一个都不打
+    assert [s["name"] for s in a.select_sites("Omnisphere")] == [
+        "nyaa", "knaben", "solidtorrents", "apibay",
+    ]
+    asmr_names = [s["name"] for s in a.select_sites("ASMR 耳かき")]
+    assert "nyaa" in asmr_names and "knaben" in asmr_names and "sukebei" in asmr_names
     # "三体" 不含任何垂直领域特征词 → 走"全都打"的兜底分支，所以是全部站点；
     # 数量由 max_sites 兜底，不会因为加站而无限变慢。
     expected = {s["name"] for s in a.sites}
@@ -198,3 +202,47 @@ async def test_no_site_selected_returns_empty_without_requests():
     async with httpx.AsyncClient(transport=httpx.MockTransport(recording)) as client:
         hits = await a.search("PPT模板", client)     # design 领域，不该打 BT 站
     assert hits == [] and seen == []
+
+
+async def test_json_bt_apis_and_asmr_routing():
+    """JSON BT 聚合（solidtorrents / apibay）解析、全零 info_hash 跳过与 ASMR 垂类路由。"""
+    from pansearch.adapters.btsearch import BtSearchAdapter, _format_bt_size
+
+    assert _format_bt_size(1024 * 1024 * 512) == "512.0 MB"
+    assert _format_bt_size(2 * 1024**3) == "2.0 GB"
+
+    def json_router(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "apibay.test" in url:
+            return httpx.Response(200, json=[
+                {"name": "No results returned", "info_hash": "0" * 40, "size": "0"},
+                {"name": "[RJ254160] ASMR Sleep FLAC", "info_hash": H1, "size": str(800 * 1024 * 1024)},
+            ])
+        if "solid.test" in url:
+            return httpx.Response(200, json={
+                "results": [
+                    {"title": "ASMR Binaural WAV", "infohash": H2, "size": 1024**3},
+                ]
+            })
+        return httpx.Response(404)
+
+    a = BtSearchAdapter({
+        "max_sites": 8,
+        "sites": [
+            {"name": "apibay", "format": "json", "items_key": "$", "title_key": "name",
+             "hash_key": "info_hash", "size_key": "size",
+             "search": "https://apibay.test/q.php?q={q}", "verticals": ["asmr"]},
+            {"name": "solidtorrents", "format": "json", "items_key": "results", "title_key": "title",
+             "hash_key": "infohash", "size_key": "size",
+             "search": "https://solid.test/api/v1/search?q={q}", "verticals": ["asmr"]},
+        ],
+    })
+    async with httpx.AsyncClient(transport=httpx.MockTransport(json_router)) as client:
+        hits = await a.search("ASMR 助眠", client)
+
+    assert len(hits) == 2
+    by_src = {h.source: h for h in hits}
+    assert set(by_src) == {"bt:apibay", "bt:solidtorrents"}
+    assert "RJ254160" in (by_src["bt:apibay"].title or "")
+    assert by_src["bt:apibay"].size == "800.0 MB"
+    assert by_src["bt:solidtorrents"].size == "1.0 GB"

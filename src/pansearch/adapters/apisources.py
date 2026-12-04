@@ -26,6 +26,7 @@ import httpx
 from ..core.http import DEFAULT_UA
 from ..core.config import CONFIG_DIR, cfg_float, config_dir
 from ..core.models import RawHit
+from ..parsing.extract import parse_time
 from ..parsing.routing import classify
 from .base import Adapter, publish_hits, register
 
@@ -96,13 +97,15 @@ def _html_items(text: str, cfg: dict) -> list[tuple[str, str]]:
     except re.error:
         return []
     for m in rx.finditer(text):
-        href = next((g for g in m.groups() if g), None) or m.group(0)
+        groups = [g for g in m.groups() if g]
+        href = groups[0] if groups else m.group(0)
         base = str(cfg.get("base") or "")
         link = href if href.startswith(("http://", "https://")) else base + href
         if link in seen:
             continue
         seen.add(link)
-        title = re.sub(r"<[^>]+>", " ", m.group(0))
+        raw_title = groups[1] if len(groups) >= 2 else m.group(0)
+        title = re.sub(r"<[^>]+>", " ", raw_title)
         title = html_mod.unescape(" ".join(title.split()))[:300]
         out.append((link, title))
     return out
@@ -194,10 +197,32 @@ def build_link(item: Any, cfg: dict) -> str | None:
 def build_title(item: Any, cfg: dict) -> str | None:
     if isinstance(item, str):
         return _xml_field(item, cfg.get("title") or "")
-    title = dig(item, cfg.get("title"))
-    if isinstance(title, list):
-        title = next((t for t in title if t), None)
-    return str(title).strip()[:300] if title else None
+    paths: list[str] = []
+    primary = cfg.get("title")
+    if isinstance(primary, list):
+        paths.extend(str(p) for p in primary if p)
+    elif primary:
+        paths.append(str(primary))
+    for fb in (cfg.get("title_fallbacks") or []):
+        if fb:
+            paths.append(str(fb))
+    title = None
+    for path in paths:
+        cand = dig(item, path)
+        if isinstance(cand, list):
+            cand = next((t for t in cand if t), None)
+        if cand not in (None, ""):
+            title = str(cand).strip()
+            if title:
+                break
+    if not title:
+        return None
+    prefix_field = cfg.get("title_prefix_field")
+    if prefix_field:
+        prefix = dig(item, str(prefix_field))
+        if prefix and str(prefix).strip() and str(prefix).strip() not in title:
+            title = f"[{str(prefix).strip()}] {title}"
+    return title[:300] or None
 
 
 @register
@@ -275,47 +300,73 @@ class ApiSourcesAdapter(Adapter):
         # POST 型 API（figshare 这类检索接口只收 POST body）：
         # body 里同样支持 {q}，与 url 模板保持一致的写法。
         method = str(api.get("method") or "get").upper()
-        try:
-            if method == "POST":
-                # 对 kw 做 JSON 字符串转义，避免查询含引号/反斜杠时破坏 JSON body
-                escaped_kw = json.dumps(kw, ensure_ascii=False)[1:-1]
-                payload = str(api.get("body") or "{}").replace("{q}", escaped_kw)
-                headers.setdefault("Content-Type", "application/json")
-                resp = await client.post(url, content=payload.encode("utf-8"),
-                                         timeout=cfg_float(api, "timeout", 15),
-                                         headers=headers)
-            else:
-                resp = await client.get(
-                    url, timeout=cfg_float(api, "timeout", 15), headers=headers,
-                )
-        except httpx.HTTPError:
-            return []
-        if resp.status_code == 429:
-            self.rate_limited.add(name)      # 记下来，便于排查"为什么这个 API 没结果"
-            return []
-        if resp.status_code != 200:
+        timeout = cfg_float(api, "timeout", 15)
+        candidate_urls = [url] + [
+            str(u).format(q=urllib.parse.quote(kw))
+            for u in (api.get("fallback_urls") or [])
+            if u
+        ]
+        resp = None
+        used_url = url
+        for cand_url in candidate_urls:
+            used_url = cand_url
+            try:
+                if method == "POST":
+                    # 对 kw 做 JSON 字符串转义，避免查询含引号/反斜杠时破坏 JSON body
+                    escaped_kw = json.dumps(kw, ensure_ascii=False)[1:-1]
+                    payload = str(api.get("body") or "{}").replace("{q}", escaped_kw)
+                    headers.setdefault("Content-Type", "application/json")
+                    resp = await client.post(
+                        cand_url,
+                        content=payload.encode("utf-8"),
+                        timeout=timeout,
+                        headers=headers,
+                    )
+                else:
+                    resp = await client.get(cand_url, timeout=timeout, headers=headers)
+            except httpx.HTTPError:
+                resp = None
+                continue
+            if resp.status_code == 200:
+                break
+            if resp.status_code == 429:
+                self.rate_limited.add(name)      # 记下来，便于排查"为什么这个 API 没结果"
+                resp = None
+                continue
+            resp = None
+        if resp is None:
             return []
 
         hits: list[RawHit] = []
+        base_source = f"api:{name}"
+        nsfw_field = api.get("nsfw_field")
+        date_field = api.get("date")
         if str(api.get("format") or "").lower() == "html":
             for link, title in _html_items(resp.text, api):
                 if not link.startswith(("http://", "https://")):
                     continue
-                hits.append(RawHit(source=f"api:{name}", kind="api", url=link,
-                                   title=title or None, origin=url))
+                hits.append(RawHit(source=base_source, kind="api", url=link,
+                                   title=title or None, origin=used_url))
             return publish_hits(hits)
 
         for item in parse_items(resp.text, api):
             link = build_link(item, api)
             if not link:
                 continue
+            source = base_source
+            if nsfw_field and not isinstance(item, str) and bool(dig(item, str(nsfw_field))):
+                source = f"{base_source}:nsfw"
+            shared_at = None
+            if date_field and not isinstance(item, str):
+                shared_at = parse_time(dig(item, str(date_field)))
             hits.append(
                 RawHit(
-                    source=f"api:{name}",
+                    source=source,
                     kind="api",
                     url=link,
                     title=build_title(item, api),
-                    origin=url,
+                    shared_at=shared_at,
+                    origin=used_url,
                 )
             )
         return publish_hits(hits)

@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from ..core.models import PanType, RawHit, Resource
 from .normalize import (
     detect_pan_type,
+    fast_classify_url,
     normalize_url,
     parse_baidu,
     pwd_from_url,
@@ -31,80 +32,108 @@ def _rrf(rank: int | None) -> float:
 
 
 def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
-    """按分享指纹合并，保留全部来源信息。"""
+    """按分享指纹合并，保留全部来源信息（单次 URL 拆解快路径）。"""
     buckets: dict[str, Resource] = {}
     ranks: dict[str, dict[str, float]] = {}
 
     for hit in hits:
-        pan_type = detect_pan_type(hit.url)
+        url = hit.url
+        pan_type, surl, key, norm_url = fast_classify_url(url)
         if pan_type is PanType.OTHER:
-            parsed = safe_urlsplit(hit.url)
+            parsed = safe_urlsplit(url)
             if hit.kind == "api" and parsed.scheme.lower() in ("http", "https") and parsed.netloc:
                 pan_type = PanType.DIRECT
             else:
                 continue
-        pwd = hit.pwd or (
-            None if pan_type in (PanType.MAGNET, PanType.DIRECT) else pwd_from_url(hit.url)
-        )
+        pwd = hit.pwd
+        if key is None:
+            if not pwd and pan_type not in (PanType.MAGNET, PanType.DIRECT):
+                if "?" in url or "#" in url or "&" in url:
+                    pwd = pwd_from_url(url)
+            if pan_type is PanType.BAIDU:
+                surl, _ = parse_baidu(url)
+            key = resource_key(pan_type, url, surl)
 
-        surl: str | None = None
-        if pan_type is PanType.BAIDU:
-            surl, _ = parse_baidu(hit.url)
-
-        key = resource_key(pan_type, hit.url, surl)
         # 同一来源转发/补搜命中只取最佳名次，不能伪装成独立来源叠加。
-        contributions = ranks.setdefault(key, {})
-        contributions[hit.source] = max(contributions.get(hit.source, 0.0), _rrf(hit.rank))
+        contributions = ranks.get(key)
+        if contributions is None:
+            contributions = {}
+            ranks[key] = contributions
+        rank = hit.rank
+        rrf_val = 0.0 if (rank is None or rank < 0) else 1.0 / (60.0 + rank)
+        source = hit.source
+        prev_rrf = contributions.get(source)
+        if prev_rrf is None or rrf_val > prev_rrf:
+            contributions[source] = rrf_val
         res = buckets.get(key)
 
         if res is None:
-            buckets[key] = Resource(
+            title = hit.title
+            query = hit.query
+            relaxed = hit.relaxed
+            origin = hit.origin
+            buckets[key] = Resource.fast_construct(
                 key=key,
                 pan_type=pan_type,
-                url=normalize_url(pan_type, hit.url, surl, pwd),
+                url=norm_url if norm_url is not None else normalize_url(pan_type, url, surl, pwd),
                 surl=surl,
                 pwd=pwd,
-                title=hit.title,
-                titles=[hit.title] if hit.title else [],
+                title=title,
+                titles=[title] if title else [],
                 size=hit.size,
                 shared_at=hit.shared_at,
-                sources=[hit.source],
+                sources=[source],
                 kinds=[hit.kind],
-                origins=[hit.origin] if hit.origin else [],
+                origins=[origin] if origin else [],
                 hit_count=1,
-                from_primary=not hit.relaxed,
+                from_primary=not relaxed,
                 # 只记**非补搜**的命中词（主查询 / 别名）。
-                # 补搜词是刻意放宽的，让它参与相关性会自相矛盾：
-                # 实测「machine learning」的补搜词是 "machine"，于是
-                # 「侵略机器 War Machine」靠单独命中 "machine" 拿到 rel=0.95，
-                # 把真正的机器学习结果压到第 6 名。
-                queries=[hit.query] if (hit.query and not hit.relaxed) else [],
-                rrf=_rrf(hit.rank),
+                queries=[query] if (query and not relaxed) else [],
+                rrf=rrf_val,
             )
             continue
 
-        # 合并
-        res.hit_count += 1
-        res.rrf = sum(contributions.values())
-        if hit.query and not hit.relaxed and hit.query not in res.queries:
-            res.queries.append(hit.query)
-        if not hit.relaxed:
-            res.from_primary = True
-        if pwd and not res.pwd:
-            res.pwd = pwd
-            res.url = normalize_url(pan_type, hit.url, surl, pwd)
-        if hit.title and hit.title not in res.titles:
-            res.titles.append(hit.title)
-        res.title = _pick_longer(res.title, hit.title)
-        if hit.size and not res.size:
-            res.size = hit.size
-        if hit.shared_at and (res.shared_at is None or hit.shared_at < res.shared_at):
-            res.shared_at = hit.shared_at
-        if hit.source not in res.sources:
-            res.sources.append(hit.source)
-        if hit.kind not in res.kinds:
-            res.kinds.append(hit.kind)
-        if hit.origin and hit.origin not in res.origins and len(res.origins) < 8:
-            res.origins.append(hit.origin)
+        # 合并（直接写 __dict__ 避免 Pydantic __setattr__ 热循环开销）
+        d = res.__dict__
+        d["hit_count"] += 1
+        d["rrf"] = sum(contributions.values())
+        query = hit.query
+        relaxed = hit.relaxed
+        if query and not relaxed:
+            queries = d["queries"]
+            if query not in queries:
+                queries.append(query)
+        if not relaxed:
+            d["from_primary"] = True
+        if pwd and not d["pwd"]:
+            d["pwd"] = pwd
+            d["url"] = normalize_url(pan_type, url, surl, pwd)
+        title = hit.title
+        if title:
+            titles = d["titles"]
+            if title not in titles:
+                titles.append(title)
+            cur_title = d["title"]
+            if not cur_title or len(title) > len(cur_title):
+                d["title"] = title
+        if hit.size and not d["size"]:
+            d["size"] = hit.size
+        shared_at = hit.shared_at
+        if shared_at is not None:
+            cur_at = d["shared_at"]
+            if cur_at is None or shared_at < cur_at:
+                d["shared_at"] = shared_at
+        sources = d["sources"]
+        if source not in sources:
+            sources.append(source)
+        kinds = d["kinds"]
+        kind = hit.kind
+        if kind not in kinds:
+            kinds.append(kind)
+        origin = hit.origin
+        if origin:
+            origins = d["origins"]
+            if len(origins) < 8 and origin not in origins:
+                origins.append(origin)
 
     return list(buckets.values())

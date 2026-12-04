@@ -34,7 +34,16 @@ def safe_urlsplit(url: str) -> SplitResult:
 
 
 def safe_hostname(url: str) -> str:
-    """永不抛异常地取 hostname（小写）。畸形 URL 返回空串。"""
+    """永不抛异常地取 hostname（小写）。常见 https://host/path 走 O(1) 字符串切片快路径。"""
+    if not isinstance(url, str) or not url:
+        return ""
+    if url.startswith(("https://", "http://")):
+        start = 8 if url[4] == "s" else 7
+        slash = url.find("/", start)
+        netloc = url[start:] if slash < 0 else url[start:slash]
+        if netloc and ":" not in netloc and "@" not in netloc and "?" not in netloc and "#" not in netloc:
+            if netloc.isascii():
+                return netloc.lower()
     try:
         return (urlsplit(url).hostname or "").lower()
     except ValueError:
@@ -50,19 +59,38 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("aliyundrive.com", PanType.ALIYUN),
     ("115cdn.com", PanType.P115),
     ("115.com", PanType.P115),
+    ("115vod.com", PanType.P115),
     ("anxia.com", PanType.P115),
     ("pan.xunlei.com", PanType.XUNLEI),
     ("cloud.189.cn", PanType.TIANYI),
     ("123pan.com", PanType.P123),
+    ("123pan.cn", PanType.P123),
     ("123912.com", PanType.P123),
     ("123684.com", PanType.P123),
     ("123865.com", PanType.P123),
+    ("123592.com", PanType.P123),
     ("drive.uc.cn", PanType.UC),
     ("mypikpak.com", PanType.PIKPAK),
     ("pikpak.me", PanType.PIKPAK),
-    # 直链资源（API 来源）：文献 / 漫画 / 公版书 / 影视直链。
-    # 学术与漫画爬页面基本爬不到（JS 渲染/反爬），但公开 API 能稳定返回结构化链接 ——
+    ("yun.139.com", PanType.MOBILE),
+    ("caiyun.139.com", PanType.MOBILE),
+    ("guangyapan.com", PanType.GUANGYA),
+    ("ctfile.com", PanType.CTFILE),
+    ("ctfile.net", PanType.CTFILE),
+    ("545c.com", PanType.CTFILE),
+    ("72k.us", PanType.CTFILE),
+    # 直链资源（API 来源）：文献 / 漫画 / ASMR / 公版书 / 开源软件 / 音频素材 / 影视直链。
+    # 学术、漫画与 ASMR 爬页面基本爬不到（JS 渲染/反爬），但公开 API 能稳定返回结构化链接 ——
     # 把 config/apis.yaml 的活跃域名同步到这里，避免在 dedupe/extract 层被静默丢弃。
+    ("asmr.one", PanType.DIRECT),
+    ("asmr-100.com", PanType.DIRECT),
+    ("asmr-200.com", PanType.DIRECT),
+    ("asmr-300.com", PanType.DIRECT),
+    ("dlsite.com", PanType.DIRECT),
+    ("freesound.org", PanType.DIRECT),
+    ("librivox.org", PanType.DIRECT),
+    ("hal.science", PanType.DIRECT),
+    ("archives-ouvertes.fr", PanType.DIRECT),
     ("arxiv.org", PanType.DIRECT),
     ("doi.org", PanType.DIRECT),
     ("openalex.org", PanType.DIRECT),
@@ -87,6 +115,15 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("libgen.", PanType.DIRECT),
     ("sci-hub.", PanType.DIRECT),
 ]
+# 蓝奏云域名按单字母后缀轮换（lanzoub/c/e/f/g/h/i/j/k/l/m/n/o/p/q/s/t/u/v/w/x/y.com + woozooo.com）
+_LANZOU_HOST_RE = re.compile(r"(?:^|\.)(?:lanzou[a-z]|woozooo)\.com$", re.I)
+_EXACT_HOST_MAP: dict[str, PanType] = {h: p for h, p in _HOST_RULES if not h.endswith(".")}
+_PREFIX_HOST_RULES: tuple[tuple[str, PanType], ...] = tuple(
+    (h, p) for h, p in _HOST_RULES if h.endswith(".")
+)
+_SUFFIX_HOST_RULES: tuple[tuple[str, str, PanType], ...] = tuple(
+    (h, "." + h, p) for h, p in _HOST_RULES if not h.endswith(".")
+)
 
 _CJK_PWD_KEYWORDS = (
     r"(?:提取密码|訪問密碼|访问密码|提取码|提取碼|访问码|訪問碼|密码|密碼)"
@@ -158,6 +195,7 @@ MAGNET_RE = re.compile(
 _SHARE_TYPED = frozenset({
     PanType.BAIDU, PanType.QUARK, PanType.ALIYUN, PanType.XUNLEI,
     PanType.TIANYI, PanType.UC, PanType.P123, PanType.P115, PanType.PIKPAK,
+    PanType.MOBILE, PanType.GUANGYA, PanType.LANZOU, PanType.CTFILE,
 })
 
 BAIDU_SURL_RE = re.compile(r"pan\.baidu\.com/s/([A-Za-z0-9_-]+)", re.I)
@@ -169,6 +207,10 @@ BAIDU_SURL_ENCODED_RE = re.compile(r"pan\.baidu\.com(?:%2F|/)s(?:%2F|/)([A-Za-z0
 #   auth.aliyundrive.com / www.aliyundrive.com/applink / member.aliyundrive.com /
 #   open.aliyundrive.com  —— 一次查询就带进 10 条"阿里云盘"噪声，全是假资源。
 _SHARE_PATH_RE = re.compile(r"^/(?:s|t|share)(?:/|$)", re.I)
+_MOBILE_PATH_RE = re.compile(r"^/(?:shareweb|link|w/i|m/i|m/s)(?:/|$)", re.I)
+_CTFILE_PATH_RE = re.compile(r"^/(?:f|d|dir|fs|file)/", re.I)
+_LANZOU_SHARE_RE = re.compile(r"^/(?:tp/)?[A-Za-z0-9_-]{6,}(?:/|$)")
+_LANZOU_NON_SHARE = frozenset({"login", "account", "register", "about", "privacy", "terms"})
 
 
 def looks_like_share(pan_type: "PanType", url: str) -> bool:
@@ -183,29 +225,79 @@ def looks_like_share(pan_type: "PanType", url: str) -> bool:
     path = parsed.path or ""
     if _SHARE_PATH_RE.match(path) or "share" in path.lower():
         return True
+    if pan_type is PanType.MOBILE:
+        if _MOBILE_PATH_RE.match(path) or "linkid=" in (parsed.query or "").lower() or "w/i/" in (parsed.fragment or "").lower():
+            return True
+    elif pan_type is PanType.CTFILE:
+        if _CTFILE_PATH_RE.match(path):
+            return True
+    elif pan_type is PanType.LANZOU:
+        seg = path.strip("/").split("/", 1)[0].lower()
+        if seg and seg not in _LANZOU_NON_SHARE and _LANZOU_SHARE_RE.match(path):
+            return True
     if path.rstrip("/") == "" and not parsed.query:
         return False
     qs = parse_qs(parsed.query)
-    return any(k in qs for k in ("surl", "shareid", "sharelink"))
+    return any(k in qs for k in ("surl", "shareid", "sharelink", "linkID"))
+
+
+def _pan_from_host(host: str) -> PanType:
+    if not host:
+        return PanType.OTHER
+    exact = _EXACT_HOST_MAP.get(host)
+    if exact is not None:
+        return exact
+    if "lanzou" in host or "woozooo" in host:
+        if _LANZOU_HOST_RE.search(host):
+            return PanType.LANZOU
+    for _suffix, dot_suffix, pan in _SUFFIX_HOST_RULES:
+        if host.endswith(dot_suffix):
+            return pan
+    for prefix, pan in _PREFIX_HOST_RULES:
+        if host.startswith(prefix) or f".{prefix}" in host:
+            return pan
+    return PanType.OTHER
 
 
 def detect_pan_type(url: str) -> PanType:
     """从 URL 判断网盘类型。"""
+    if not url:
+        return PanType.OTHER
     if url.startswith("magnet:"):
         return PanType.MAGNET
-    host = safe_hostname(url)
-    if not host:
-        return PanType.OTHER
-    for suffix, pan in _HOST_RULES:
-        if suffix.endswith("."):
-            # 前缀式规则：域名是轮换的（libgen.is / .li / .rs、sci-hub.se / .st / .ru），
-            # 没法逐个列举。注意不能走下面的 host.endswith("." + suffix) ——
-            # 那要求 host 里出现 ".libgen."，永远匹配不到，这些链接会被静默丢掉。
-            if host.startswith(suffix) or f".{suffix}" in host:
-                return pan
-        elif host == suffix or host.endswith("." + suffix):
-            return pan
-    return PanType.OTHER
+    return _pan_from_host(safe_hostname(url))
+
+
+def fast_classify_url(url: str) -> tuple[PanType, str | None, str | None, str | None]:
+    """单遍解析常见干净网盘 URL，一次返回 (pan_type, surl, key, norm_url)。
+
+    对需要复杂拆解的 URL（含 query/fragment/baidu/magnet/非标准主机）返回
+    (pan_type, None, None, None)，交由调用方走完整通用路径，行为 100% 一致。
+    """
+    if not url:
+        return PanType.OTHER, None, None, None
+    if url.startswith("magnet:"):
+        return PanType.MAGNET, None, None, None
+    if (
+        url.startswith(("https://", "http://"))
+        and "?" not in url
+        and "#" not in url
+        and "@" not in url
+    ):
+        start = 8 if url[4] == "s" else 7
+        slash = url.find("/", start)
+        if slash > start:
+            raw_host = url[start:slash]
+            if ":" not in raw_host and raw_host.isascii():
+                host = raw_host.lower()
+                pan = _pan_from_host(host)
+                if pan is PanType.OTHER or pan is PanType.BAIDU or pan is PanType.DIRECT:
+                    return pan, None, None, None
+                path = url[slash:].rstrip("/")
+                if path:
+                    return pan, None, f"{pan.value}:{host}{path}", url
+                return pan, None, None, None
+    return detect_pan_type(url), None, None, None
 
 
 def is_bare_pwd(token: str) -> bool:
@@ -296,6 +388,14 @@ def normalize_url(pan_type: PanType, url: str, surl: str | None, pwd: str | None
         return f"https://pan.baidu.com/s/{surl}"
     if pan_type is PanType.MAGNET:
         return _strip_magnet_dn(url)
+    # 常见干净 URL 快路径：无 query/fragment 时直接返回，省去 urlsplit
+    if (
+        pan_type is not PanType.DIRECT
+        and url.startswith(("https://", "http://"))
+        and "?" not in url
+        and "#" not in url
+    ):
+        return url
     parsed = safe_urlsplit(url)
     if parsed.scheme and parsed.netloc:
         if pan_type is PanType.DIRECT and parsed.query:
@@ -315,6 +415,22 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
         if m:
             return f"magnet:{m.group(1).lower()}"
         return f"magnet:{url}"
+    # 常见干净网盘分享链接快路径（避免反复 urlsplit）
+    if (
+        pan_type is not PanType.DIRECT
+        and url.startswith(("https://", "http://"))
+        and "?" not in url
+        and "#" not in url
+        and "@" not in url
+    ):
+        start = 8 if url[4] == "s" else 7
+        slash = url.find("/", start)
+        if slash > start:
+            host = url[start:slash]
+            if ":" not in host and host.isascii():
+                path = url[slash:].rstrip("/")
+                if path:
+                    return f"{pan_type.value}:{host.lower()}{path}"
     parsed = safe_urlsplit(url)
     path = parsed.path.rstrip("/")
     if pan_type is PanType.DIRECT and parsed.hostname and parsed.query:

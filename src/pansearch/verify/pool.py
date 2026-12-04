@@ -450,6 +450,16 @@ class VerifierPool:
         （新结论照常写回缓存，供 verify --no-cache 与手动单卡复验使用）。
         """
         bypass_cache = no_cache or (not use_cache)
+        batch_cached: dict[tuple[str, str | None], VerifyResult] = {}
+        if not bypass_cache and hasattr(self.cache, "get_many"):
+            pairs = [
+                (res.surl if res.pan_type is PanType.BAIDU else res.key, res.pwd)
+                for res in resources
+                if self.supports(res.pan_type) and self._lookup_early(res) is None
+            ]
+            if pairs:
+                batch_cached = self.cache.get_many(pairs)
+
         pending: list[Resource] = []
         awaiting: list[tuple[Resource, asyncio.Task]] = []
         for res in resources:
@@ -461,7 +471,12 @@ class VerifierPool:
                 if early is not None:
                     awaiting.append((res, early))
                     continue
-                cached = self.cached_result(res)
+                cache_pair = (res.surl if res.pan_type is PanType.BAIDU else res.key, res.pwd)
+                cached = (
+                    batch_cached.get(cache_pair)
+                    if batch_cached
+                    else self.cached_result(res)
+                )
                 if cached is not None:
                     self._apply_cached(res, cached)
                     continue

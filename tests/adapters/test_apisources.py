@@ -272,3 +272,69 @@ async def test_http_429_is_recorded_and_skipped():
         hits = await a.search("machine learning", client)
     assert hits == []
     assert "arxiv" in a.rate_limited, "被限流要记下来，便于排查为什么这个 API 没结果"
+
+
+async def test_asmr_vertical_routing_nsfw_tagging_and_fallbacks():
+    """ASMR 垂类路由、RJ 编号识别、nsfw_field 标记与 --sfw 过滤、title_fallbacks、fallback_urls。"""
+    from pansearch.parsing.routing import classify
+    from pansearch.search.filters import filter_adult_hits
+
+    assert "asmr" in classify("ASMR 助眠")
+    assert "asmr" in classify("同人音声 耳かき")
+    assert "asmr" in classify("RJ254160")
+    assert "asmr" in classify("rj01068095")
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "primary.asmr.test" in url:
+            return httpx.Response(503, text="down")
+        if "backup.asmr.test" in url:
+            return httpx.Response(200, json={
+                "works": [
+                    {"id": 254160, "source_id": "RJ254160", "title": "癒しの耳かき", "nsfw": False},
+                    {"id": 999999, "source_id": "RJ999999", "title": "R18 音声", "nsfw": True},
+                ]
+            })
+        return httpx.Response(404)
+
+    a = ApiSourcesAdapter({"apis": [{
+        "name": "asmr_one",
+        "vertical": "asmr",
+        "url": "https://primary.asmr.test/api/search/{q}",
+        "fallback_urls": ["https://backup.asmr.test/api/search/{q}"],
+        "format": "json",
+        "items": "works",
+        "title": "missing_title",
+        "title_fallbacks": ["title"],
+        "title_prefix_field": "source_id",
+        "link_template": "https://asmr.one/work/{source_id}",
+        "nsfw_field": "nsfw",
+    }]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        hits = await a.search("ASMR 助眠", client)
+
+    assert len(calls) == 2, "主域名 503 后必须自动回退到 fallback_urls"
+    assert len(hits) == 2
+    assert hits[0].title == "[RJ254160] 癒しの耳かき"
+    assert hits[0].source == "api:asmr_one"
+    assert hits[1].source == "api:asmr_one:nsfw"
+
+    # --sfw 仅过滤 nsfw=True 条目，保留全年龄 ASMR
+    sfw_hits, pruned = filter_adult_hits(hits, cfg={"adult_sources": ["api:asmr_one:nsfw"]})
+    assert pruned == 1
+    assert [h.url for h in sfw_hits] == ["https://asmr.one/work/RJ254160"]
+
+
+def test_parse_items_html_two_group_href_title():
+    from pansearch.adapters.apisources import _html_items
+
+    html = '<a href="https://www.dlsite.com/home/work/=/product_id/RJ254160.html" title="癒しの耳かき">x</a>'
+    cfg = {
+        "format": "html_links",
+        "link_re": r'href="(https://www\.dlsite\.com/home/work/=/product_id/RJ\d+\.html)"[^>]*title="([^"]+)"',
+    }
+    items = _html_items(html, cfg)
+    assert items == [("https://www.dlsite.com/home/work/=/product_id/RJ254160.html", "癒しの耳かき")]

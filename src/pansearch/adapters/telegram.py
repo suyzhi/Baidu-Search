@@ -19,7 +19,14 @@ from ..parsing.extract import excerpt
 from ..core.models import RawHit
 from ..parsing.normalize import BARE_PAN_RE, MAGNET_RE, URL_RE
 from ..parsing.query import matching_text, query_info, term_present
-from ..index import TgCrawler, TgIndex, load_channels, rows_to_hits
+from ..index import (
+    TgCrawler,
+    TgIndex,
+    acquire_readonly,
+    load_channels,
+    release_readonly,
+    rows_to_hits,
+)
 from .base import Adapter, register
 
 
@@ -73,21 +80,23 @@ class TelegramAdapter(Adapter):
 
     def _lookup(self, kw: str) -> tuple[list[dict], bool]:
         try:
-            index = TgIndex(self.db_path, read_only=True)
+            index, ident = acquire_readonly(self.db_path)
         except FileNotFoundError:
             return [], True
+        discard = False
         try:
             empty = index.is_empty()
             if empty:
                 return [], True
             return index.search(kw, limit=max(1, cfg_int(self.cfg, "max_hits", 400))), False
         except sqlite3.OperationalError:
+            discard = True
             return [], index.is_empty()
         finally:
-            index.close()
+            release_readonly(index, ident, discard=discard)
 
     async def _lookup_async(self, kw: str) -> tuple[list[dict], bool]:
-        """在只读线程里检索本地索引；被取消/超时时立刻调用 idx.interrupt() 释放 SQLite。"""
+        """在只读线程里检索本地索引（复用只读连接池热页缓存）；取消/超时立刻中断 SQLite。"""
         active: list[TgIndex] = []
         cancelled = False
 
@@ -95,13 +104,15 @@ class TelegramAdapter(Adapter):
             if cancelled:
                 return [], False
             try:
-                idx = TgIndex(self.db_path, read_only=True)
+                idx, ident = acquire_readonly(self.db_path)
             except FileNotFoundError:
                 return [], True
             active.append(idx)
+            discard = False
             try:
                 if cancelled:
                     idx.interrupt()
+                    discard = True
                     return [], False
                 empty = idx.is_empty()
                 if empty:
@@ -109,9 +120,10 @@ class TelegramAdapter(Adapter):
                 rows = idx.search(kw, limit=max(1, cfg_int(self.cfg, "max_hits", 400)))
                 return rows, False
             except sqlite3.OperationalError:
+                discard = True
                 return [], idx.is_empty()
             finally:
-                idx.close()
+                release_readonly(idx, ident, discard=discard or cancelled)
 
         task = asyncio.create_task(asyncio.to_thread(run))
         try:
@@ -203,8 +215,8 @@ class TelegramAdapter(Adapter):
 
     @staticmethod
     def _to_hits(rows: list[dict], kw: str = "") -> list[RawHit]:
-        """委托 `index.parser.rows_to_hits`，按每个链接自己的局部上下文生成标题。"""
-        return rows_to_hits(rows, kw, local_title_fn=TelegramAdapter._local_title)
+        """委托 `index.parser.rows_to_hits` 的 O(M) 单遍快速路径（支持多镜像回退与合集隔离）。"""
+        return rows_to_hits(rows, kw)
 
 
 __all__ = ["TelegramAdapter"]

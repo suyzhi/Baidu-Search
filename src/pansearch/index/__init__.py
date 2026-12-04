@@ -31,7 +31,13 @@ from .parser import (
     rows_to_hits,
 )
 from .search import RANK_MAX_CANDIDATES, RECHECK_BUDGET_SECONDS, SCAN_CAP
-from .store import DEFAULT_DB, TgIndex
+from .store import (
+    DEFAULT_DB,
+    TgIndex,
+    acquire_readonly,
+    close_readonly_pool,
+    release_readonly,
+)
 from .text import match_phrase, ngram_encode, ngram_tokens, reset_cache, term_idf
 
 __all__ = [
@@ -52,7 +58,9 @@ __all__ = [
     "TgCrawler",
     "TgIndex",
     "TgMessage",
+    "acquire_readonly",
     "append_channels",
+    "close_readonly_pool",
     "deepen_pages",
     "empty_retry_seconds",
     "ensure_index",
@@ -64,6 +72,7 @@ __all__ = [
     "ngram_encode",
     "ngram_tokens",
     "parse_channel_page",
+    "release_readonly",
     "reset_cache",
     "rows_to_hits",
     "term_idf",

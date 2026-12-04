@@ -24,12 +24,32 @@ PORT="${PANSOU_PORT:-8888}"
 BIND="${PANSOU_BIND:-127.0.0.1}"
 READY_TIMEOUT="${PANSOU_READY_TIMEOUT:-30}"
 
-# 频道清单与插件清单取自 PanSou 官方 docker-compose.yml
-CHANNELS="tgsearchers7,Aliyun_4K_Movies,yunpanx,yp123pan,yunpanxunlei,tianyifc,peccxinpd,gotopan,PanjClub,baicaoZY,MCPH02,MCPH03,bdwpzhpd,Q66Share,ucwpzy,shareAliyun,Quark_Movies,XiangxiuNBB,ucquark,xx123pan,yingshifenxiang123,zyfb123,Lsp115,taoxgzy,Channel_Shares_115,vip115hot,wp123zy,yunpan139,yunpan189,yunpanuc,yydf_hzl,leoziyuan,yoyokuakeduanju,TG654TG,QukanMovie,yeqingjie_GJG666,movielover8888_film3,Baidu_netdisk,D_wusun,FLMdongtianfudi,KaiPanshare,rjyxfx,PikPak_Share_Channel,newproductsourcing,QuarkFree,yunpanNB,kkdj001,xxzlzn,pxyunpanxunlei,jxwpzy,kuakedongman,xiangnikanj,solidsexydoll,guoman4K,zdqxm,kduanju,cilidianying,CBduanju,SharePanFilms,dzsgx,BooksRealm,douerpan,Netdisk_Movies,yunpanquark,ciliziyuanku,jzmm_123pan,wpan8,mqte5,regengguangya,regeng115,regeng123,yy80986098,pan_guangya,guangyapan_episode,guangya_hdhive,guangyapindao,quark_res,domgmingapk,dianying4k,tgbokee,ucshare,gokuapan,WFYSFX03,gimy100,gimy115iso,fcij5,xvth5,xuexiziliaobaibaoku,phzvip,jdbigdiscount,youxigs,zhoulanziyuan,seedhub_pro,jnjy_5,xxziliao,wpzyk,ruanjianfenxiang77,jpnd5,XunLeiPinDao,a123fxme,WPpindao,kuyupan,djya5,zh_vip,gdsharing,guangyaya2026,alyp_17362,baidyunpan,yunpans,rbzhwpzy"
+# 频道清单取自 PanSou 官方最新 docker-compose.yml，并可选合并仓库 config/tg_channels.txt 中已验证频道
+BASE_CHANNELS="tgsearchers7,Aliyun_4K_Movies,yunpanx,yp123pan,yunpanxunlei,tianyifc,peccxinpd,gotopan,PanjClub,baicaoZY,MCPH02,MCPH03,bdwpzhpd,Q66Share,ucwpzy,shareAliyun,Quark_Movies,XiangxiuNBB,ucquark,xx123pan,yingshifenxiang123,zyfb123,Lsp115,taoxgzy,Channel_Shares_115,vip115hot,wp123zy,yunpan139,yunpan189,yunpanuc,yydf_hzl,leoziyuan,yoyokuakeduanju,TG654TG,QukanMovie,yeqingjie_GJG666,movielover8888_film3,Baidu_netdisk,D_wusun,FLMdongtianfudi,KaiPanshare,rjyxfx,PikPak_Share_Channel,newproductsourcing,QuarkFree,yunpanNB,kkdj001,xxzlzn,pxyunpanxunlei,jxwpzy,kuakedongman,xiangnikanj,solidsexydoll,guoman4K,zdqxm,kduanju,cilidianying,CBduanju,SharePanFilms,dzsgx,BooksRealm,douerpan,Netdisk_Movies,yunpanquark,ciliziyuanku,jzmm_123pan,wpan8,mqte5,regengguangya,regeng115,regeng123,yy80986098,pan_guangya,guangyapan_episode,guangya_hdhive,guangyapindao,quark_res,domgmingapk,dianying4k,tgbokee,ucshare,gokuapan,WFYSFX03,gimy100,gimy115iso,fcij5,xvth5,xuexiziliaobaibaoku,phzvip,jdbigdiscount,youxigs,zhoulanziyuan,seedhub_pro,jnjy_5,xxziliao,wpzyk,ruanjianfenxiang77,jpnd5,XunLeiPinDao,a123fxme,WPpindao,kuyupan,djya5,zh_vip,gdsharing,guangyaya2026,alyp_17362,baidyunpan,yunpans,rbzhwpzy,Panzi88com"
+PANSOU_MAX_CHANNELS="${PANSOU_MAX_CHANNELS:-260}"
+CHANNELS="$BASE_CHANNELS"
+if [ -f "config/tg_channels.txt" ] && command -v python3 >/dev/null 2>&1; then
+  CHANNELS="$(python3 - "$BASE_CHANNELS" "$PANSOU_MAX_CHANNELS" <<'PY'
+import pathlib, sys
+base = [c.strip() for c in sys.argv[1].split(",") if c.strip()]
+cap = max(len(base), int(sys.argv[2]))
+seen = {c.lower() for c in base}
+out = list(base)
+for line in pathlib.Path("config/tg_channels.txt").read_text(encoding="utf-8").splitlines():
+    name = line.split("#", 1)[0].strip().lstrip("@")
+    if name and name.lower() not in seen:
+        seen.add(name.lower())
+        out.append(name)
+        if len(out) >= cap:
+            break
+print(",".join(out))
+PY
+)"
+fi
 
-# 插件清单 = 官方 docker-compose 的 68 个 + 上游仓库里可编译的 40 个（剔除上游无 .go 半成品 pioz）。
-# 每个插件都对应一个独立的网盘搜索站点，开着不用的代价只是慢一点的查询。
-PLUGINS="dyyjpro,duoduo,djgou,feikuai,gaoqing888,gying,hdmoli,haitunsou,hunhepan,ikantv,jutoushe,kkv,dy4k,libvio,lingjisp,lou1,melost,meitizy,miosou,nyaa,ouge,panlian,pansearch,qqpd,quark4k,quarksoo,quarktv,qupanshe,sousou,thepiratebay,ting77,wanou,weibo,xb6v,xiaokupan,xiaozhang,xiaoyu,yingso,yulinshufa,yunso,yunsou,zlxapp,zxzj,rrbt,quarkres,diduan,erxiao,huban,labi,muou,shandian,zhizhen,clxiong,cyg,jsnoteclub,duanjuw,dyyj,nsgame,cldi,clmao,susu,u3c3,5266ys,dygang,leso,btbtlb,aipan,sopanya,javdb,ahhhhfs,aikanzy,alupan,ash,bixin,buerchen,daishudj,discourse,haisou,hdr4k,hjzhencai,jikepan,jupansou,kkmao,kpkuang,leijing,miaoso,mikuclub,mizixing,pan365,pan666,panta,panwiki,panyq,panzun,pianku,qingying,qiwei,qupansou,sdso,wuji,xdpan,xdyh,xiaoji,xinjuc,xuexizhinan,xys,yiove,ypfxw,yuhuage"
+# 插件清单 = 上游活跃插件（纳入 488run / woniu / erxiaopan，剔除上游已确认失效的 djgou / dy4k / yingso / yulinshufa 与半成品 pioz）。
+# 每个插件都对应一个独立的网盘搜索站点，去掉已死插件可避免空占并发 worker 与超时预算。
+PLUGINS="488run,woniu,erxiaopan,dyyjpro,duoduo,feikuai,gaoqing888,gying,hdmoli,haitunsou,hunhepan,ikantv,jutoushe,kkv,libvio,lingjisp,lou1,melost,meitizy,miosou,nyaa,ouge,panlian,pansearch,qqpd,quark4k,quarksoo,quarktv,qupanshe,sousou,thepiratebay,ting77,wanou,weibo,xb6v,xiaokupan,xiaozhang,xiaoyu,yunso,yunsou,zlxapp,zxzj,rrbt,quarkres,diduan,erxiao,huban,labi,muou,shandian,zhizhen,clxiong,cyg,jsnoteclub,duanjuw,dyyj,nsgame,cldi,clmao,susu,u3c3,5266ys,dygang,leso,btbtlb,aipan,sopanya,javdb,ahhhhfs,aikanzy,alupan,ash,bixin,buerchen,daishudj,discourse,haisou,hdr4k,hjzhencai,jikepan,jupansou,kkmao,kpkuang,leijing,miaoso,mikuclub,mizixing,pan365,pan666,panta,panwiki,panyq,panzun,pianku,qingying,qiwei,qupansou,sdso,wuji,xdpan,xdyh,xiaoji,xinjuc,xuexizhinan,xys,yiove,ypfxw,yuhuage"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "未找到 docker。先安装：brew install colima docker" >&2
@@ -77,7 +97,8 @@ docker run -d --name pansou --restart unless-stopped \
   -e ASYNC_PLUGIN_ENABLED=true \
   -e ASYNC_RESPONSE_TIMEOUT="${PANSOU_ASYNC_TIMEOUT:-8}" \
   -e ASYNC_CACHE_TTL_HOURS=6 \
-  -e ASYNC_MAX_BACKGROUND_WORKERS=80 \
+  -e ASYNC_MAX_BACKGROUND_WORKERS=120 \
+  -e ASYNC_MAX_BACKGROUND_TASKS=200 \
   "$IMAGE"
 
 # HTTP 就绪探针（默认等待最多 30s，避免容器刚启动立刻查询撞连接拒绝）

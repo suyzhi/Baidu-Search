@@ -230,6 +230,24 @@ def _check_sqlite_db(
             if has_msgs and not fts_built:
                 status = _rollup_status([status, "warn"])
                 issues.append("FTS5 索引未构建（检索将回退慢速 LIKE）")
+            elif fts_built and _table_exists(db, "tg_fts_docsize") and _table_exists(db, "tg_channels"):
+                fts_docs = int(
+                    (db.execute("SELECT COUNT(*) FROM tg_fts_docsize").fetchone() or [0])[0] or 0
+                )
+                total_msgs = int(
+                    (db.execute("SELECT COALESCE(SUM(msg_count), 0) FROM tg_channels").fetchone() or [0])[0]
+                    or 0
+                )
+                orphan_docs = max(0, fts_docs - total_msgs)
+                orphan_ratio = round(orphan_docs / fts_docs, 4) if fts_docs > 0 else 0.0
+                detail["fts_docs"] = fts_docs
+                detail["fts_orphan_docs"] = orphan_docs
+                detail["fts_orphan_ratio"] = orphan_ratio
+                if total_msgs > 0 and orphan_docs > 10000 and orphan_ratio >= 0.20:
+                    status = _rollup_status([status, "warn"])
+                    issues.append(
+                        f"FTS5 含 {orphan_docs} 条幽灵文档（占比 {orphan_ratio * 100:.0f}%，建议运行 pansearch index optimize）"
+                    )
 
         if integrity:
             qc_rows = db.execute("PRAGMA quick_check").fetchall()

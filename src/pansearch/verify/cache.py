@@ -214,6 +214,51 @@ class VerifyCache:
             size_hint=size_hint,
         )
 
+    def get_many(self, items: list[tuple[str, str | None]]) -> dict[tuple[str, str | None], VerifyResult]:
+        """批量查询验活缓存（单次 IN 查询替代 N 次往返，大幅加速大结果集验活恢复）。"""
+        if not items:
+            return {}
+        key_to_pair: dict[str, tuple[str, str | None]] = {}
+        for surl, pwd in items:
+            if not surl:
+                continue
+            mk = self.make_key(surl, pwd)
+            key_to_pair.setdefault(mk, (surl, pwd))
+        if not key_to_pair:
+            return {}
+        now = time.time()
+        all_keys = list(key_to_pair)
+        out: dict[tuple[str, str | None], VerifyResult] = {}
+        for i in range(0, len(all_keys), 500):
+            chunk = all_keys[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                "SELECT surl, status, errno, method, note, checked_at, pwd_verified, title_hint, size_hint"
+                f" FROM verify_cache WHERE surl IN ({marks})",
+                chunk,
+            ).fetchall()
+            for raw_key, status, errno, method, note, checked_at, pwd_verified, title_hint, size_hint in rows:
+                ttl = self.dead_ttl if status in _DEAD_STATUSES else self.ttl
+                if ttl > 0 and now - checked_at > ttl:
+                    continue
+                try:
+                    st = Status(status)
+                except ValueError:
+                    continue
+                pair = key_to_pair.get(raw_key)
+                if pair is not None:
+                    out[pair] = VerifyResult(
+                        status=st,
+                        errno=errno,
+                        method=f"cache:{method or ''}".rstrip(":"),
+                        note=note,
+                        checked_at=_dt(checked_at),
+                        pwd_verified=bool(pwd_verified),
+                        title_hint=title_hint,
+                        size_hint=size_hint,
+                    )
+        return out
+
     def put(self, surl: str, result: VerifyResult, pwd: str | None = None) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO verify_cache"

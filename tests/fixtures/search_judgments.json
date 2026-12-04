@@ -703,5 +703,210 @@
         "grade": 0
       }
     ]
+  },
+  {
+    "query": "刺客信条 英灵殿",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "名称：刺客信条：英灵殿 完全版 全DLC 解压即玩",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "《刺客信条：英灵殿》中文版",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "名称：刺客信条 全系列合集 描述：包含黑旗、奥德赛、英灵殿等历代合集",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "名称：上古卷轴5 天际重制版 简介：新增类似刺客信条英灵殿动作战斗模组",
+        "grade": 0
+      },
+      {
+        "id": "d4",
+        "title": "名称：只狼：影逝二度 完全版",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "三体 小说",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "学习资料: 《三体Ⅱ.MOBI》",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "名称：《三体》全三册 刘慈欣原著小说 EPUB",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "名称：我的三体 1-4季 简介：这部动画忠实还原了刘慈欣原著《三体》",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "名称：三体入侵：我编造了聊斋 小说全集",
+        "grade": 1
+      },
+      {
+        "id": "d4",
+        "title": "名称：斗罗大陆 小说 全本",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "庆余年 第二季 全集",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "名称：庆余年 第二季 全集 (2024) 4K",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "庆余年 S02 全集 高清",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "庆余年 第一季 全集",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "斗破苍穹 (2018) #电视剧 #古装 #奇幻 豆瓣: 4.4 庆余年第二季全集同款主演",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "流浪地球 2 蓝光",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "名称：流浪地球2 (2023) 蓝光 4K HDR",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "流浪地球2 蓝光原盘 中文字幕",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "精选科幻大合集 1. 沙丘 2. 流浪地球2 蓝光 3. 三体 4. 星际穿越 5. 银翼杀手",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "流浪地球仪 安装指南 蓝光护眼",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "machine learning textbook",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "Statistical Machine Learning Textbook PDF",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "Foundations of Machine Learning Textbook 2nd Edition",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "Pink Floyd Discography Track 1 Learning To Fly Track 2 Wish You Were Here Track 3 Textbook Edition Track 4 Welcome to the Machine",
+        "grade": 0
+      },
+      {
+        "id": "d3",
+        "title": "Deep Learning Notes",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "C# 入门教程",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "C# 入门教程 从零基础到精通 完整视频",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "名称：C# 语言入门教程（初级+中级+高级）",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "求资源 C# 入门教程 扫码进群 免费领",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "C++ 入门教程 完整版",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "ASMR 助眠",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "名称：ASMR 助眠音声合集 FLAC 无损",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "【ASMR】耳かき 助眠白噪音 WAV",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "ASMR 助眠 每日精选",
+        "grade": 1
+      },
+      {
+        "id": "d3",
+        "title": "周杰伦 演唱会 4K 蓝光",
+        "grade": 0
+      }
+    ]
+  },
+  {
+    "query": "RJ254160",
+    "documents": [
+      {
+        "id": "d0",
+        "title": "[RJ254160] 癒しの耳かき ASMR 音声",
+        "grade": 2
+      },
+      {
+        "id": "d1",
+        "title": "RJ254160 FLAC 无损",
+        "grade": 2
+      },
+      {
+        "id": "d2",
+        "title": "[RJ999999] 其他同人音声作品",
+        "grade": 0
+      }
+    ]
   }
 ]

@@ -170,6 +170,23 @@ def index_build_fts() -> None:
     )
 
 
+@index_app.command("optimize")
+def index_optimize(
+    rebuild: bool = typer.Option(False, "--rebuild", help="强制从现有 tokens 重建 FTS5（消除全部幽灵文档）"),
+) -> None:
+    """清理 FTS5 幽灵文档并合并倒排分片（纯 SQLite 内部操作，大幅提速）。"""
+    with TgIndex() as index:
+        with console.status("[cyan]正在优化 FTS5 倒排索引…[/cyan]"):
+            info = index.optimize_fts(rebuild=True if rebuild else None)
+    b, a = info["before"], info["after"]
+    console.print(
+        f"[green]完成[/green]（{info['seconds']:.1f}s，{'已重建+合并' if info['rebuilt'] else '已合并分片'}）："
+        f"FTS 文档 {b['fts_docs']} → {a['fts_docs']} ｜ "
+        f"幽灵文档 {b['orphan_docs']} → {a['orphan_docs']} ｜ "
+        f"分片 {b['segments']} → {a['segments']}"
+    )
+
+
 @index_app.command("stats")
 def index_stats(
     fast: bool = typer.Option(False, "--fast", help="走 O(channels) 快速统计，跳过全表扫描"),

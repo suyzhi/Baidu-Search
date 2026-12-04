@@ -2,7 +2,23 @@
 
 输入一个关键词，**并发打穿多个数据源**，把散落全网的网盘分享链接捞回来，**去重、验活、排序**，用一份干净的结果呈现。
 
-**百度网盘优先 + 全类型兜底**（夸克 / 阿里云盘 / 115 / 迅雷 / 天翼 / 123 / UC / PikPak / 磁力）。
+**百度网盘优先 + 全类型兜底**（夸克 / 阿里云盘 / 115 / 迅雷 / 天翼 / 123 / UC / PikPak / 移动 / 光鸭 / 蓝奏 / 城通 / 磁力 / 直链）。
+
+### 2026-12-04：资源版图扩容（含 ASMR）+ 10 倍级端到端提速 + 准确度跃升
+
+- **资源范围大幅扩容（含一等 ASMR 垂类）**：
+  - **新增 4 种网盘类型**（11 → 15 个活跃类型）：`mobile`（移动云盘 `yun.139.com`）、`guangya`（光鸭云盘）、`lanzou`（蓝奏云全系轮换域名）、`ctfile`（城通网盘），同步补齐 123/115 镜像域名、内联 `pan:` 操作符与 Web 筛选芯片。
+  - **一等 ASMR 资源体系**：新增 `asmr` 垂类与 `RJ\d{6,8}` 编号自动识别，接入 `asmr_one`（多节点自动回退 + `nsfw_field` 逐条打标，全年龄 ASMR 在 `--sfw` 下自动保留、R18 自动过滤）、`dlsite_home`、`dlsite_maniax`、`freesound`、BT 站 `nyaa`/`dmhy`/`knaben`/`solidtorrents`/`apibay`/`sukebei` 以及 ASMR/音声/课程/电子书等 **59 个实测可用 TG 频道**（448 → 507）。
+  - **新增 14 个公开 API（20 → 34，垂类槽位 25 → 53）与 3 个 BT/磁力聚合源（4 → 7）**：覆盖 `asmr_one`、`dlsite_home`、`dlsite_maniax`、`freesound`、`archive_audio`、`archive_software`、`archive_movies`、`librivox`、`bangumi`、`anilist`、`github`、`flathub`、`fdroid`、`hal`，以及 `knaben`、`solidtorrents`、`apibay`。
+  - **PanSou Docker 同步上游并扩容**（`scripts/docker/start-pansou.sh`）：对齐最新上游插件并动态合并 `config/tg_channels.txt`（默认最多 260 频道）。
+- **搜索性能 10x+ 提速（真实 15.2 GB / 576.6 万行索引实测，无查询缓存作弊）**：
+  - **根除 FTS5 幽灵膨胀**：将 `upsert` 由 `INSERT OR REPLACE` 改为 `ON CONFLICT DO UPDATE`（保 `rowid` 触发 `tg_messages_au`），新增 `pansearch index optimize [--rebuild]` 与 `doctor` 幽灵行检测；本机索引重建后 `tg_fts_docsize` 从 1,224.7 万降至 576.6 万（0 幽灵行，24 分片合并为 1）。
+  - **FTS5 词频感知快路径 + 正向扫描 + 符号下推**：基于缓存 `tg_vocab` 免除双查询 `COUNT(*)`，高频词/全装入场景跳过全量 `bm25()` 并在满足全量召回时改用 SQLite FTS5 正向扫描，对 `C#`/`C++` 等符号词将 `instr()` 下推至 SQLite C 层，并引入只读连接池与 `VerifyCache.get_many()` 批量验活查询。
+  - **热路径深度优化**：`rows_to_hits()` O(M) 单遍链接定位、零正则填充快判、单遍 URL 分类（`fast_classify_url`）、零循环 `fast_construct`、已归一化文本零重复 OpenCC 匹配（`term_present_norm`）与数学等价的 `confidently_irrelevant` 复用。
+  - 同机 8 组基准（`scripts/eval/benchmark_search.py --database .cache/tg_index.sqlite3`，3 轮中位数）：总 `lookup_ms` **574.69 ms → 24.42 ms（23.5×）**，总 `rank_filter_ms` **86.44 ms → 9.53 ms（9.1×）**，端到端 `total_ms` **785.60 ms → 75.80 ms（10.4×，均耗时 9.48 ms/词）**；200 词离线全量回归（`scripts/eval/fulltest.py`）从 **22s → 8s**。
+- **内容准确度体系升级**：
+  - 新增主标题/正文结构切分与**正文描述劫持拦截**（阻断「上古卷轴5 简介提及刺客信条」「斗破苍穹 #标签 提及庆余年」等误排前排）、**编号大合集清单同项共现校验**与专享降权、**纯英文多词短语紧凑度检查**（阻断曲目表跨百字误中 `machine learning`）、多链接合集纯英文兄弟串台隔离、单链英标+中文正文上下文保留，以及同人/求资源广告/预告解说/Mod/媒体冲突质量乘子。
+  - 独立标注集扩展至 **34 组查询**（`quality_eval.py --gate` 全部 4 个套件通过）；200 词真实索引离线全量测试 `top20` 主题词缺失与低相关率均降至 **0/3395（0.00%）**。
 
 ### 2026-09-30：索引保鲜 + 永久死链 + 翻到哪验到哪 + 同作品先出一条
 

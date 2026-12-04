@@ -277,3 +277,44 @@ def test_parsing_layer_is_pure_python():
                     assert alias.name.split(".")[0] not in forbidden, f"{py_file.name} imports {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in forbidden, f"{py_file.name} imports {node.module}"
+
+
+def test_new_pan_types_and_asmr_direct_hosts():
+    from pansearch.parsing.normalize import fast_classify_url, looks_like_share
+    from pansearch.parsing.query import parse_query
+
+    pan_cases = [
+        ("https://yun.139.com/shareweb/#/w/i/2i5c7ABC", PanType.MOBILE, True),
+        ("https://caiyun.139.com/m/i?1A5Cxyz", PanType.MOBILE, True),
+        ("https://guangyapan.com/box/share/abc123", PanType.GUANGYA, True),
+        ("https://wwi.lanzout.com/iAbCd1234", PanType.LANZOU, True),
+        ("https://pan.lanzouq.com/b0123abcd", PanType.LANZOU, True),
+        ("https://url12.ctfile.com/f/123456-789012-abcd", PanType.CTFILE, True),
+        ("https://www.123pan.cn/s/abc-xyz", PanType.P123, True),
+        ("https://www.123592.com/s/abc-xyz", PanType.P123, True),
+        ("https://115vod.com/s/sw12345", PanType.P115, True),
+        ("https://asmr.one/work/RJ254160", PanType.DIRECT, True),
+        ("https://asmr-200.com/work/RJ01012345", PanType.DIRECT, True),
+        ("https://www.dlsite.com/home/work/=/product_id/RJ254160.html", PanType.DIRECT, True),
+        ("https://freesound.org/s/12345/", PanType.DIRECT, True),
+        ("https://librivox.org/search?title=dune", PanType.DIRECT, True),
+        ("https://hal.science/hal-01234567", PanType.DIRECT, True),
+    ]
+    for url, expected, share_ok in pan_cases:
+        assert detect_pan_type(url) is expected, url
+        assert looks_like_share(expected, url) is share_ok, url
+        # fast_classify_url 必须与 detect_pan_type / resource_key / normalize_url 保持一致
+        pan, _surl, key, norm_url = fast_classify_url(url)
+        assert pan is expected, url
+        if key is not None:
+            assert key == resource_key(pan, url, None), url
+            assert norm_url == normalize_url(pan, url, None, None), url
+
+    # 蓝奏云非分享页不误判为分享链接
+    assert looks_like_share(PanType.LANZOU, "https://www.lanzoux.com/account.php") is False
+
+    # 内联 pan: 操作符覆盖全部新增网盘别名
+    pq = parse_query("ASMR pan:mobile,guangya,lanzou,ctfile")
+    assert set(pq.include_pans) == {PanType.MOBILE, PanType.GUANGYA, PanType.LANZOU, PanType.CTFILE}
+    pq_cn = parse_query("软件 pan:移动,蓝奏,城通,光鸭")
+    assert set(pq_cn.include_pans) == {PanType.MOBILE, PanType.LANZOU, PanType.CTFILE, PanType.GUANGYA}

@@ -24,9 +24,13 @@ class PanType(str, Enum):
     P123 = "123"
     P115 = "115"
     PIKPAK = "pikpak"
+    MOBILE = "mobile"
+    GUANGYA = "guangya"
+    LANZOU = "lanzou"
+    CTFILE = "ctfile"
     MAGNET = "magnet"
-    # 直链资源：文献（arXiv/Crossref/OpenAlex）、漫画（MangaDex）、公版书等。
-    # 学术与漫画这两个领域用 HTTP 爬页面基本爬不到（JS 渲染 / 反爬），
+    # 直链资源：文献（arXiv/Crossref/OpenAlex）、漫画（MangaDex）、ASMR（asmr.one/DLsite）、公版书等。
+    # 学术/漫画/ASMR 这些领域用 HTTP 爬页面基本爬不到（JS 渲染 / 反爬），
     # 但它们有公开 API —— 把 API 结果当一等资源接进来。
     DIRECT = "direct"
     OTHER = "other"
@@ -46,6 +50,10 @@ _PAN_LABELS = {
     PanType.P123: "123网盘",
     PanType.P115: "115网盘",
     PanType.PIKPAK: "PikPak",
+    PanType.MOBILE: "移动云盘",
+    PanType.GUANGYA: "光鸭云盘",
+    PanType.LANZOU: "蓝奏云",
+    PanType.CTFILE: "城通网盘",
     PanType.MAGNET: "磁力链接",
     PanType.DIRECT: "直链资源",
     PanType.OTHER: "其他",
@@ -100,6 +108,45 @@ class RawHit(BaseModel):
     query: str | None = None        # 由哪个查询词命中（别名/补搜时用于正确打分）
     rank: int | None = None         # 同一来源/查询内的名次（RRF 多源融合用）
 
+    @classmethod
+    def fast_construct(
+        cls,
+        *,
+        source: str,
+        kind: str,
+        url: str,
+        pwd: str | None = None,
+        title: str | None = None,
+        size: str | None = None,
+        shared_at: datetime | None = None,
+        origin: str | None = None,
+        relaxed: bool = False,
+        query: str | None = None,
+        rank: int | None = None,
+    ) -> RawHit:
+        """零校验快速构造（布局与 BaseModel.model_construct 完全一致，避免逐字段循环开销）。"""
+        m = object.__new__(cls)
+        object.__setattr__(m, "__dict__", {
+            "source": source,
+            "kind": kind,
+            "url": url,
+            "pwd": pwd,
+            "title": title,
+            "size": size,
+            "shared_at": shared_at,
+            "origin": origin,
+            "relaxed": relaxed,
+            "query": query,
+            "rank": rank,
+        })
+        object.__setattr__(m, "__pydantic_fields_set__", set(_RAWHIT_FIELDS))
+        object.__setattr__(m, "__pydantic_extra__", None)
+        object.__setattr__(m, "__pydantic_private__", None)
+        return m
+
+
+_RAWHIT_FIELDS = frozenset(RawHit.model_fields)
+
 
 class VerifyResult(BaseModel):
     status: Status
@@ -145,6 +192,57 @@ class Resource(BaseModel):
     score: float = 0.0
     work_group: str | None = None
     group_size: int = 1
+
+    @classmethod
+    def fast_construct(
+        cls,
+        *,
+        key: str,
+        pan_type: PanType,
+        url: str,
+        surl: str | None,
+        pwd: str | None,
+        title: str | None,
+        titles: list[str],
+        size: str | None,
+        shared_at: datetime | None,
+        sources: list[str],
+        kinds: list[str],
+        origins: list[str],
+        hit_count: int,
+        from_primary: bool,
+        queries: list[str],
+        rrf: float,
+    ) -> Resource:
+        """零校验快速构造（布局与 BaseModel.model_construct 完全一致）。"""
+        m = object.__new__(cls)
+        object.__setattr__(m, "__dict__", {
+            "key": key,
+            "pan_type": pan_type,
+            "url": url,
+            "surl": surl,
+            "pwd": pwd,
+            "title": title,
+            "size": size,
+            "shared_at": shared_at,
+            "sources": sources,
+            "kinds": kinds,
+            "origins": origins,
+            "hit_count": hit_count,
+            "from_primary": from_primary,
+            "queries": queries,
+            "titles": titles,
+            "relevance": 0.0,
+            "rrf": rrf,
+            "verify": None,
+            "score": 0.0,
+            "work_group": None,
+            "group_size": 1,
+        })
+        object.__setattr__(m, "__pydantic_fields_set__", set(_RESOURCE_FIELDS))
+        object.__setattr__(m, "__pydantic_extra__", None)
+        object.__setattr__(m, "__pydantic_private__", None)
+        return m
 
     @property
     def status(self) -> Status:
@@ -201,3 +299,6 @@ class Resource(BaseModel):
             "分享时间": self.shared_at.strftime("%Y-%m-%d") if self.shared_at else "",
             "来源页面": self.origins[0] if self.origins else "",
         }
+
+
+_RESOURCE_FIELDS = frozenset(Resource.model_fields)

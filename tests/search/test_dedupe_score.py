@@ -448,3 +448,57 @@ def test_sort_resources_round_robin_pan_diversity_and_cluster_metadata():
     plain = sort_resources([a_q1, a_q2, a_bd, b_q1], diversify=False)
     assert plain == [a_q1, a_q2, a_bd, b_q1]
     assert a_q1.group_size == 3 and b_q1.group_size == 1
+
+
+def test_headline_hijack_catalog_dump_and_ascii_proximity():
+    """核心准确度防线：描述劫持、编号大合集串项、英文短语跨百字误配与媒体/同人/伪资源降权。"""
+    from pansearch.search.score import _relevance, confidently_irrelevant
+
+    # 1. 描述正文劫持：上古卷轴5 说明里提到刺客信条英灵殿 -> 必须判无关
+    hijack = _make("1HJ1", Status.ALIVE, title="名称：上古卷轴5 天际重制版 简介：新增类似刺客信条英灵殿机制")
+    real_game = _make("1RL1", Status.ALIVE, title="名称：刺客信条：英灵殿 完全版 全DLC")
+    assert confidently_irrelevant(hijack, "刺客信条 英灵殿") is True
+    assert confidently_irrelevant(real_game, "刺客信条 英灵殿") is False
+    assert _relevance(hijack, "刺客信条 英灵殿") < 0.35
+
+    # 标签/豆瓣分割后的正文劫持（斗破苍穹 #电视剧 #古装 ... 豆瓣: 4.4 提及庆余年）
+    tag_hijack = _make("1HJ2", Status.ALIVE, title="斗破苍穹 (2018) #电视剧 #古装 #奇幻 豆瓣: 4.4 庆余年第二季主演同款")
+    assert confidently_irrelevant(tag_hijack, "庆余年 第二季") is True
+
+    # 演员/作者查询不得被误判为劫持
+    actor_ok = _make("1AC1", Status.ALIVE, title="名称：庆余年 第二季 主演：张若昀 简介：范闲归来")
+    assert confidently_irrelevant(actor_ok, "张若昀 庆余年") is False
+
+    # 2. 编号大合集清单：跨项拼凑判无关；同项命中保留但排在专享资源之后
+    cross_item = _make("1CT1", Status.ALIVE, title="合集 1. 刺客信条：黑旗 2. 维京英灵殿纪录片 3. 战神4 4. 只狼")
+    same_item = _make("1CT2", Status.ALIVE, title="合集 1. 沙丘 2. 流浪地球2 4K 3. 三体 4. 星际穿越")
+    dedicated = _make("1DD1", Status.ALIVE, title="名称：流浪地球2 4K HDR")
+    assert confidently_irrelevant(cross_item, "刺客信条 英灵殿") is True
+    assert confidently_irrelevant(same_item, "流浪地球 2") is False
+    scored_cat = sort_resources(score_all([same_item, dedicated], "流浪地球 2"))
+    assert scored_cat[0] is dedicated
+
+    # 3. 纯英文多词短语跨度检查（Pink Floyd 曲目表误中 machine learning）
+    pink_floyd = _make(
+        "1PF1", Status.ALIVE,
+        title="Pink Floyd Anthology: 01 Learning To Fly - 02 Comfortably Numb - 03 Time - 04 Money - 05 Welcome to the Machine",
+    )
+    ml_book = _make("1ML1", Status.ALIVE, title="Statistical Machine Learning Textbook PDF")
+    assert confidently_irrelevant(pink_floyd, "machine learning") is True
+    assert confidently_irrelevant(ml_book, "machine learning") is False
+
+    # 4. 质量乘子：原著小说高于同人与动画，正经课程高于求资源广告
+    novel = _make("1NV1", Status.ALIVE, title="名称：《三体》全三册 EPUB 小说")
+    fanfic = _make("1FF1", Status.ALIVE, title="三体入侵：我编造了聊斋 小说")
+    anime = _make("1AN1", Status.ALIVE, title="名称：我的三体 1-4季 简介：动画还原刘慈欣原著《三体》")
+    scored_nov = sort_resources(score_all([fanfic, anime, novel], "三体 小说"))
+    assert scored_nov[0] is novel
+
+    course = _make("1CS1", Status.ALIVE, title="C# 教程 零基础到精通完整视频")
+    spam = _make("1SP1", Status.ALIVE, title="求资源 C# 教程 扫码进群免费领")
+    scored_cs = sort_resources(score_all([spam, course], "C# 教程"))
+    assert scored_cs[0] is course
+
+    # 5. fast_construct 产出合法 Pydantic 对象（可正常序列化）
+    dumped = novel.model_dump()
+    assert dumped["pan_type"] is PanType.BAIDU and dumped["key"] == novel.key

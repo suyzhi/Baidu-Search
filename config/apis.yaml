@@ -169,6 +169,11 @@ apis:
     format: json
     items: data
     title: attributes.title.en
+    title_fallbacks:
+      - attributes.title.zh
+      - attributes.title.zh-hk
+      - attributes.title.ja-ro
+      - attributes.title.ja
     link_template: "https://mangadex.org/title/{id}"
 
   # ---- 以下 4 个 API 于 2026-09-21 逐个实测收录（括号内为当次响应的命中数）----
@@ -247,3 +252,161 @@ apis:
     items: results
     title: bibjson.title
     link_template: "https://doaj.org/article/{id}"
+
+  # ---- ASMR / 同人音声 / 立体声助眠（实测可用，含 RJ 号与 nsfw 自动标注）----
+  - name: asmr_one
+    vertical: asmr
+    enabled: true
+    weight: 0.9
+    url: "https://api.asmr-200.com/api/search/{q}?order=dl_count&sort=desc&page=1"
+    fallback_urls:
+      - "https://api.asmr-100.com/api/search/{q}?order=dl_count&sort=desc&page=1"
+      - "https://api.asmr.one/api/search/{q}?order=dl_count&sort=desc&page=1"
+    format: json
+    items: works
+    title: title
+    title_prefix_field: source_id
+    link_template: "https://www.asmr.one/work/{source_id}"
+    nsfw_field: nsfw
+    date: release
+
+  # DLsite 全年龄音声直链（SFW 可保留）
+  - name: dlsite_home
+    vertical: asmr
+    enabled: true
+    weight: 0.75
+    url: "https://www.dlsite.com/home/fsr/=/language/jp/keyword/{q}/"
+    format: html
+    link_re: '<a[^>]+href="(https://www\.dlsite\.com/home/work/=/product_id/RJ\d+\.html)"[^>]*title="([^"]+)"'
+
+  # DLsite 同人音声（含 R18，由 adult_sources 在 --sfw 下按来源过滤）
+  - name: dlsite_maniax
+    vertical: asmr
+    enabled: true
+    weight: 0.75
+    url: "https://www.dlsite.com/maniax/fsr/=/language/jp/keyword/{q}/"
+    format: html
+    link_re: '<a[^>]+href="(https://www\.dlsite\.com/maniax/work/=/product_id/RJ\d+\.html)"[^>]*title="([^"]+)"'
+
+  # Freesound 免费音频触发音 / ASMR 采样 / 音效素材库
+  - name: freesound
+    vertical: asmr,audio-tool,music
+    enabled: true
+    weight: 0.65
+    url: "https://freesound.org/search/?q={q}"
+    base: "https://freesound.org"
+    format: html
+    link_re: '<a[^>]+href="(/people/[^"]+/sounds/\d+/)"[^>]*>([^<]+)</a>'
+
+  # ---- 垂直补齐：有声书 / 音频 / 软件 / 课程 / 动漫漫画 / 开源学术 ----
+  - name: archive_audio
+    vertical: asmr,music,course
+    enabled: true
+    weight: 0.65
+    url: "https://archive.org/advancedsearch.php?q={q}+AND+mediatype:audio&fl[]=identifier&fl[]=title&rows=20&output=json"
+    format: json
+    items: response.docs
+    title: title
+    link_template: "https://archive.org/details/{identifier}"
+
+  - name: archive_software
+    vertical: software,audio-tool,game
+    enabled: true
+    weight: 0.65
+    url: "https://archive.org/advancedsearch.php?q={q}+AND+mediatype:software&fl[]=identifier&fl[]=title&rows=20&output=json"
+    format: json
+    items: response.docs
+    title: title
+    link_template: "https://archive.org/details/{identifier}"
+
+  - name: archive_movies
+    vertical: movie,anime
+    enabled: true
+    weight: 0.6
+    url: "https://archive.org/advancedsearch.php?q={q}+AND+mediatype:movies&fl[]=identifier&fl[]=title&rows=20&output=json"
+    format: json
+    items: response.docs
+    title: title
+    link_template: "https://archive.org/details/{identifier}"
+
+  - name: librivox
+    vertical: ebook,asmr,music
+    enabled: true
+    weight: 0.6
+    url: "https://librivox.org/api/feed/audiobooks/?title=^{q}&format=json"
+    format: json
+    items: books
+    title: title
+    link: url_librivox
+
+  - name: bangumi
+    vertical: anime,comic,game,music
+    enabled: true
+    weight: 0.7
+    url: "https://api.bgm.tv/search/subject/{q}?responseGroup=small&max_results=20"
+    format: json
+    items: list
+    title: name_cn
+    title_fallbacks:
+      - name
+    link_template: "https://bgm.tv/subject/{id}"
+
+  - name: anilist
+    vertical: anime,comic
+    enabled: true
+    weight: 0.65
+    method: POST
+    url: "https://graphql.anilist.co"
+    body: '{"query": "query ($s: String) { Page(perPage: 20) { media(search: $s) { id title { native english romaji } siteUrl } } }", "variables": {"s": "{q}"}}'
+    format: json
+    items: data.Page.media
+    title: title.native
+    title_fallbacks:
+      - title.english
+      - title.romaji
+    link: siteUrl
+
+  - name: github
+    vertical: software,course
+    enabled: true
+    weight: 0.7
+    headers:
+      Accept: "application/vnd.github+json"
+    url: "https://api.github.com/search/repositories?q={q}&sort=stars&per_page=20"
+    format: json
+    items: items
+    title: full_name
+    link: html_url
+    min_interval: 6.0
+
+  - name: flathub
+    vertical: software
+    enabled: true
+    weight: 0.6
+    method: POST
+    url: "https://flathub.org/api/v2/search"
+    body: '{"query": "{q}"}'
+    format: json
+    items: hits
+    title: name
+    link_template: "https://flathub.org/apps/{app_id}"
+
+  - name: fdroid
+    vertical: software
+    enabled: true
+    weight: 0.6
+    url: "https://search.f-droid.org/api/search_apps?q={q}"
+    format: json
+    items: apps
+    title: name
+    link: url
+
+  - name: hal
+    vertical: academic
+    enabled: true
+    weight: 0.65
+    url: "https://api.archives-ouvertes.fr/search/?q={q}&rows=20&wt=json&fl=title_s,uri_s"
+    format: json
+    items: response.docs
+    title: title_s
+    link: uri_s

@@ -37,16 +37,26 @@ VERTICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "course": (
         "教程", "课程", "网课", "培训", "教学", "视频教程", "公开课", "训练营",
-        "课件", "讲义", "course", "tutorial", "lecture",
+        "课件", "讲义", "course", "tutorial", "lecture", "考研", "考公", "雅思", "托福",
     ),
     "software": (
         "软件", "破解", "激活", "注册机", "绿色版", "便携版", "免安装", "office",
         "adobe", "photoshop", "windows", "mac", "工具", "效率", "app", "工具包",
+        "autocad", "blender", "matlab", "premiere", "after effects", "davinci",
+        "jetbrains", "pycharm", "vmware", "parallels",
     ),
     "audio-tool": (
-        "vst", "vst3", "音源", "合成器", "采样", "kontakt", "serum", "omnisphere",
-        "宿主", "daw", "cubase", "fl studio", "ableton", "logic", "插件",
-        "混音", "母带", "效果器", "preset", "音色", "soundbank", "大气合成器",
+        "vst", "vst3", "音源", "合成器", "采样", "采样包", "鼓组", "kontakt", "serum",
+        "omnisphere", "fabfilter", "valhalla", "vital", "massive", "izotope", "ozone",
+        "waves", "spitfire", "studio one", "reaper", "宿主", "daw", "cubase",
+        "fl studio", "ableton", "logic", "插件", "混音", "母带", "效果器",
+        "preset", "音色", "soundbank", "大气合成器",
+    ),
+    "asmr": (
+        "asmr", "音声", "同人音声", "助眠", "哄睡", "耳骚", "耳かき", "耳舐め",
+        "舔耳", "掏耳", "耳语", "囁き", "バイノーラル", "binaural", "dlsite",
+        "kikoeru", "白噪音", "无人声", "颅内高潮", "奥术魔刃", "催眠音声",
+        "声控", "步非烟", "日南", "canan", "macoto", "周防帕特拉",
     ),
     "game": (
         "游戏", "steam", "switch", "ps5", "ps4", "xbox", "汉化", "免安装",
@@ -69,6 +79,9 @@ VERTICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
         "manga", "manhwa", "manhua", "webtoon", "doujin",
     ),
 }
+
+# DLsite 作品编号（如 RJ254160 / RJ01234567 / VJ012345）自动命中 asmr 垂类
+_DLSITE_CODE_RE = re.compile(r"(?<![a-z0-9])rj\d{6,8}(?![a-z0-9])")
 
 # 通用站永远参与（不挑领域）
 GENERAL_VERTICAL = "general"
@@ -150,6 +163,8 @@ def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
                 covered.extend(fresh)
         if score:
             scores[vertical] = score
+    if _DLSITE_CODE_RE.search(text):
+        scores["asmr"] = scores.get("asmr", 0.0) + 2.0
     if not scores:
         return []
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))

@@ -12,6 +12,10 @@ pan_priority:
   - "123"
   - uc
   - pikpak
+  - mobile
+  - guangya
+  - lanzou
+  - ctfile
   - magnet
 
 sources:
@@ -76,7 +80,7 @@ sources:
     # 表现就是"整源超时、什么都没拿到"。放到 5 qps + 并发 8 让几遍并行跑。
     concurrency: 8
     rate_limit_qps: 5.0
-    max_sites: 4
+    max_sites: 7
     # 不重试：nyaa 的 504 重试会让单站从 12s 变成 24s，正好顶到整源预算上限，
     # 于是"所有站都被一个站的偶发抖动拖住"。宁可少一次重试，也不要整源被砍。
     retries: 0
@@ -260,6 +264,8 @@ scoring:
 adult_sources:
   - "plugin:javdb"     # PanSou 的 JavDB 插件（成人影片数据库）
   - "bt:sukebei"       # sukebei.nyaa.si（nyaa 的成人分区）
+  - "api:asmr_one:nsfw"  # asmr.one 标记为 nsfw=true 的同人音声（全年龄 ASMR 默认保留）
+  - "api:dlsite_maniax"  # DLsite Maniax 成人向同人音声分区（全年龄 dlsite_home 默认保留）
 
 # 抓取阶段的整体截止时间（秒）：没单独配 deadline 的源用它。
 # 2026-09-22 按用户要求放宽到 25s：宁可多等几秒，也要让每个源跑完，

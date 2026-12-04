@@ -88,11 +88,13 @@ def match_phrase(term: str) -> str | None:
     return '"' + " ".join(toks) + '"'
 
 
-# ---------------------------------------------------------------- IDF（线程安全 + 按路径隔离）
+# ---------------------------------------------------------------- IDF / DF（线程安全 + 按路径隔离）
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 _conn_path: str | None = None
 _idf_cache: dict[tuple[str, str], float] = {}
+_df_cache: dict[tuple[str, str], int] = {}
+_docs_cache: dict[str, int] = {}
 _docs: int | None = None
 
 
@@ -141,10 +143,12 @@ def _connection(path) -> sqlite3.Connection | None:
 
 
 def reset_cache() -> None:
-    """索引重建或切换 DB 后清掉 IDF 缓存与只读连接（线程安全）。"""
+    """索引重建或切换 DB 后清掉 IDF/DF 缓存与只读连接（线程安全）。"""
     with _lock:
         _close_conn_locked()
         _idf_cache.clear()
+        _df_cache.clear()
+        _docs_cache.clear()
 
 
 def _total_docs_locked(conn: sqlite3.Connection) -> int:
@@ -163,6 +167,64 @@ def _total_docs_locked(conn: sqlite3.Connection) -> int:
 def _total_docs(conn: sqlite3.Connection) -> int:
     with _lock:
         return _total_docs_locked(conn)
+
+
+def _db_cache_id(conn: sqlite3.Connection, db_path: str | Path | None = None) -> str:
+    if db_path is not None:
+        try:
+            p = Path(db_path)
+            st = p.stat()
+            return f"{p.resolve()}:{st.st_ino}:{st.st_size}"
+        except OSError:
+            return str(db_path)
+    return f"conn:{id(conn)}"
+
+
+def total_fts_docs(conn: sqlite3.Connection, db_path: str | Path | None = None) -> int:
+    """返回 FTS5 总文档数（按 DB 身份缓存，避免每次查询重扫 docsize）。"""
+    key = _db_cache_id(conn, db_path)
+    with _lock:
+        cached = _docs_cache.get(key)
+        if cached is not None:
+            return cached
+    try:
+        n = int(conn.execute("SELECT COUNT(*) FROM tg_fts_docsize").fetchone()[0])
+    except sqlite3.Error:
+        try:
+            n = int(conn.execute("SELECT COUNT(*) FROM tg_fts").fetchone()[0])
+        except sqlite3.Error:
+            n = 0
+    with _lock:
+        if len(_docs_cache) > 32:
+            _docs_cache.clear()
+        _docs_cache[key] = n
+    return n
+
+
+def token_df(
+    conn: sqlite3.Connection,
+    token: str,
+    db_path: str | Path | None = None,
+) -> int | None:
+    """查询单个 FTS5 token 的文档频率（带内存缓存，微秒级）。"""
+    if not token:
+        return None
+    db_key = _db_cache_id(conn, db_path)
+    cache_key = (db_key, token)
+    with _lock:
+        cached = _df_cache.get(cache_key)
+        if cached is not None:
+            return cached
+    try:
+        row = conn.execute("SELECT doc FROM tg_vocab WHERE term = ?", (token,)).fetchone()
+    except sqlite3.Error:
+        return None
+    df = int(row[0]) if row else 0
+    with _lock:
+        if len(_df_cache) > 32768:
+            _df_cache.clear()
+        _df_cache[cache_key] = df
+    return df
 
 
 def term_idf(term: str, path=None) -> float | None:
@@ -200,5 +262,12 @@ def term_idf(term: str, path=None) -> float | None:
 
 
 __all__ = [
-    "DEFAULT_DB", "match_phrase", "ngram_encode", "ngram_tokens", "reset_cache", "term_idf",
+    "DEFAULT_DB",
+    "match_phrase",
+    "ngram_encode",
+    "ngram_tokens",
+    "reset_cache",
+    "term_idf",
+    "token_df",
+    "total_fts_docs",
 ]

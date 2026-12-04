@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import html as html_mod
 import re
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from ..core.config import CONFIG_DIR, config_dir
 from ..core.models import RawHit
 from ..parsing.extract import excerpt, extract_from_text, html_to_text
-from ..parsing.normalize import URL_RE, detect_pan_type, pwd_from_url
-from ..parsing.query import matching_text
+from ..parsing.normalize import BARE_PAN_RE, MAGNET_RE, URL_RE, detect_pan_type, pwd_from_url
+from ..parsing.query import (
+    matching_text,
+    normalize_text,
+    query_info,
+    query_terms,
+    subject_terms,
+    term_present,
+    term_present_norm,
+)
 
 DEFAULT_CHANNELS_FILE = CONFIG_DIR / "tg_channels.txt"
 _INITIAL_CHANNELS_FILE = DEFAULT_CHANNELS_FILE
@@ -31,16 +41,75 @@ _TEXT_RE = re.compile(
 )
 _TIME_RE = re.compile(r'<time[^>]*datetime="([^"]+)"')
 
-# 链接前文里常见、但不说明"这是什么资源"的词
+# 链接前文里常见、但不说明"这是什么资源"的词（含常见镜像/转存/防失联宣传语）
 _FILLER_WORDS = re.compile(
     # 「提取码: abcd」连同码值一起去掉，码值不是标题内容
     r"(?:提取码|密码|访问码|(?<![a-z])(?:pwd|code))\s*[:：=]?\s*[a-z0-9]{4,6}(?![a-z0-9])|"
-    r"百度网盘|百度云|百度|夸克网盘|夸克|阿里云盘|阿里|迅雷云盘|迅雷|天翼云盘|天翼|移动云盘|"
+    r"手机转存防失联|转存防失联|防失联|失效不补|防和谐|先转存|请转存|尽快转存|保存后观看|"
+    r"在线观看|原画观看|备用链接|备用地址|高速下载|免登录|不限速|点我下载|点击下载|点此下载|"
+    r"长按复制|复制链接|扫码下载|群内获取|更多资源|关注频道|订阅频道|欢迎关注|投稿联系|"
+    r"百度网盘|百度云|百度|夸克网盘|夸克|阿里云盘|阿里|迅雷云盘|迅雷|天翼云盘|天翼|移动云盘|光鸭云盘|蓝奏云|城通网盘|"
     r"123云盘|123网盘|115网盘|uc网盘|磁力链接|磁力|网盘|链接|地址|下载|提取码|"
-    r"密码|访问码|分享|资源|备用|点击|打开|复制|"
+    r"密码|访问码|分享|资源|备用|点击|打开|复制|转存|手机|主链|备链|镜像|通道|线路|补档|补链|防丢|"
     # 英文词要有词边界：不能把 Xcode、Lucky 拆成 x、lcky
-    r"(?<![a-z])(?:uc|pikpak|pwd|code|link|download)(?![a-z])"
+    r"(?<![a-z])(?:uc|pikpak|pwd|code|link|download|app)(?![a-z])"
 )
+_PROMO_ONLY_CUE = re.compile(
+    r"(?:防失联|转存|失效|防和谐|空间|会员|关注|频道|私信|免责|声明|"
+    r"备用|线路|通道|手机|客户端|福利|新用户|点此|补档|不限速|免登录|防丢|扫码)",
+    re.I,
+)
+_NON_ALNUM_RE = re.compile(r"[\W_\d]+")
+_PWD_QUERY_RE = re.compile(r"[?&](?:pwd|password|code|public)=[^\s]+")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff]")
+# 所有可能出现在 _FILLER_WORDS 里的汉字集合：任何落在此集合之外的汉字绝不可能被 _FILLER_WORDS 消掉；
+# 只要段首前 48 字内出现 ≥2 个集合外汉字，即可在 O(1) 零正则下直接确认非填充（数学上 100% 等价）。
+_FILLER_CJK_CHARS = frozenset(
+    "提取码密码访问手机转存防失联效不补和谐先请尽快保存后观看在线原画备用链接地址高速下载免登录限速"
+    "点我击此长按复制扫码群内获取更多资源关注频道订阅欢迎投稿联系百度网盘云夸克阿里迅雷天翼移动光鸭"
+    "蓝奏城通磁力分享打开主链备镜像通道路档丢"
+)
+_EMBEDDED_LINK_RE = re.compile(
+    r"(?:https?://\S+|magnet:\?\S+)"
+)
+_TRAIL_EMPTY_LABEL_ONE_RE = re.compile(
+    r"[\s✅🔗📌👉👇]*(?:链接|地址|百度网盘|夸克网盘|阿里云盘|迅雷云盘|天翼云盘|移动云盘|光鸭云盘|115网盘|123网盘|夸克|百度|阿里|迅雷|天翼)\s*[:：]?$"
+)
+_TRAIL_LABEL_LAST_CHARS = frozenset(":：接址盘克度里雷翼")
+
+
+def _strip_embedded_urls(text: str, *, already_flat: bool = False) -> str:
+    """清理标题里残留的裸链接和末尾空网盘标签，防止原帖多链接直接漏进展示标题（O(1) 尾切片线性无回溯）。"""
+    if "http" in text or "magnet:" in text:
+        text = _EMBEDDED_LINK_RE.sub(" ", text)
+        already_flat = False
+    if not already_flat:
+        text = " ".join(text.split())
+    cleaned = text
+    for _ in range(4):
+        if not cleaned or cleaned[-1] not in _TRAIL_LABEL_LAST_CHARS:
+            break
+        tail = cleaned[-28:]
+        new_tail = _TRAIL_EMPTY_LABEL_ONE_RE.sub("", tail)
+        if new_tail == tail:
+            break
+        cleaned = (cleaned[:-28] + new_tail).strip(" \t\n:：-—|｜·,，、") if len(cleaned) > 28 else new_tail.strip(" \t\n:：-—|｜·,，、")
+    return cleaned if len(cleaned) >= 4 else text
+
+
+def _find_url_pos(text: str, url: str) -> int:
+    pos = text.find(url)
+    if pos >= 0:
+        return pos
+    if url.startswith(("https://", "http://")):
+        bare = url.split("://", 1)[1]
+        pos = text.find(bare)
+        if pos >= 0:
+            return pos
+        pos = text.lower().find(bare.lower())
+        if pos >= 0:
+            return pos
+    return -1
 
 
 @dataclass
@@ -52,10 +121,45 @@ class TgMessage:
     links: list[dict] = field(default_factory=list)
 
 
+@lru_cache(maxsize=4096)
+def _is_filler_short(segment: str) -> bool:
+    low = segment.lower()
+    if "http" in low or "magnet:" in low:
+        low = _EMBEDDED_LINK_RE.sub(" ", low)
+    if "?" in low or "&" in low:
+        low = _PWD_QUERY_RE.sub(" ", low)
+    rest = _FILLER_WORDS.sub(" ", low)
+    rest = _NON_ALNUM_RE.sub("", rest)
+    return len(rest) < 2
+
+
 def _is_filler(segment: str) -> bool:
-    """链接前文只有提取码/网盘名这类填充时，不能当标题。"""
-    rest = _FILLER_WORDS.sub(" ", matching_text(segment))
-    rest = re.sub(r"[\W_\d]+", "", rest)  # 标点、emoji、纯数字
+    """链接前文只有提取码/网盘名/镜像防失联宣传语这类填充时，不能当标题。"""
+    if not segment:
+        return True
+    # 零正则 O(1) 快判（无论长短都优先走！）：不含 URL/参数时，只要前 48 字内出现
+    # ≥2 个不在填充字表里的汉字，数学上 100% 不可能被 _FILLER_WORDS 消空，彻底省去 65 分支正则
+    if "http" not in segment and "magnet:" not in segment and "?" not in segment and "&" not in segment:
+        non_filler = 0
+        for ch in segment[:48]:
+            if "\u4e00" <= ch <= "\u9fff" and ch not in _FILLER_CJK_CHARS:
+                non_filler += 1
+                if non_filler >= 2:
+                    return False
+    # 短分隔语（夸克网盘 / 百度网盘 / 链接 / 备用地址 / 提取码）命中 O(1) 短串缓存
+    if len(segment) <= 48:
+        return _is_filler_short(segment)
+    if "http" not in segment and "magnet:" not in segment and "?" not in segment and "&" not in segment:
+        head = segment[:64].lower()
+        if len(_NON_ALNUM_RE.sub("", _FILLER_WORDS.sub(" ", head))) >= 10:
+            return False
+    low = segment.lower()
+    if "http" in low or "magnet:" in low:
+        low = _EMBEDDED_LINK_RE.sub(" ", low)
+    if "?" in low or "&" in low:
+        low = _PWD_QUERY_RE.sub(" ", low)
+    rest = _FILLER_WORDS.sub(" ", low)
+    rest = _NON_ALNUM_RE.sub("", rest)  # 标点、emoji、纯数字
     return len(rest) < 2
 
 
@@ -64,26 +168,141 @@ def _parse_posted_at(value: object) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return value
-    s = str(value).strip().replace("Z", "+00:00")
-    for fmt in (None, "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
+    s = str(value).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
         try:
-            return datetime.fromisoformat(s) if fmt is None else datetime.strptime(s, fmt)
+            return datetime.strptime(s, fmt)
         except ValueError:
             continue
     return None
 
 
-def local_title(text: str, url: str, kw: str, width: int = 300) -> str | None:
-    """取链接**紧邻的前文**作为它自己的标题，避免合集帖张冠李戴。"""
-    pos = text.find(url)
+def _fast_excerpt(flat: str, norm_terms: tuple[str, ...], width: int = 300) -> str:
+    """已压平空白的文本快速摘要：复用预解析的 norm_terms，同时保留文首主标题避免简介关键词把片名裁掉。"""
+    if not flat:
+        return ""
+    if len(flat) <= width:
+        return flat
+    pos = -1
+    if norm_terms:
+        low_flat: str | None = None
+        norm_flat: str | None = None
+        head_limit = width - 40
+        for nt in norm_terms:
+            if nt.isascii():
+                if low_flat is None:
+                    low_flat = flat.lower()
+                found = low_flat.find(nt)
+            else:
+                found = flat.find(nt)
+                if found < 0:
+                    # 标点隔开的中文标题（如「沙丘：预言」对应「沙丘预言」）：若首二字已在文首窗口内，
+                    # 直接保留文首摘要，免去对整篇长文跑繁简归一（OpenCC）
+                    if len(nt) >= 2 and flat.find(nt[:2], 0, head_limit) >= 0:
+                        return flat[:width] + "…"
+                    if norm_flat is None:
+                        norm_flat = normalize_text(flat)
+                    found = norm_flat.find(nt)
+                    if found >= 0 and len(norm_flat) != len(flat):
+                        found = min(found, len(flat) - 1)
+            if found >= 0:
+                pos = found
+                break
+    if pos < 0 or pos < width - 40:
+        return flat[:width] + "…"
+    # 命中点在长正文深处：保留文首 96 字主标题 + 命中上下文窗口，避免丢掉「名称：... 描述：...」头信息
+    head_len = min(96, width // 3)
+    tail_budget = max(80, width - head_len - 3)
+    start = max(head_len, pos - tail_budget // 2)
+    end = min(len(flat), start + tail_budget)
+    start = max(head_len, end - tail_budget)
+    if start <= head_len:
+        return flat[:width] + "…"
+    return flat[:head_len].rstrip() + " … " + flat[start:end] + ("…" if end < len(flat) else "")
+
+
+def _all_link_spans(text: str, *, expected_links: int = 0) -> list[tuple[int, int]]:
+    """单遍扫出正文内所有链接区间，避免多链接消息 O(M²) 重复正则扫描。
+
+    若 URL_RE + MAGNET_RE 已找齐全部链接，跳过昂贵的 50 分支裸域名正则 BARE_PAN_RE。
+    """
+    spans: list[tuple[int, int]] = []
+    if "http" in text:
+        for m in URL_RE.finditer(text):
+            spans.append((m.start(), m.end()))
+    if "magnet:" in text:
+        for m in MAGNET_RE.finditer(text):
+            spans.append((m.start(), m.end()))
+    if (expected_links <= 0 or len(spans) < expected_links) and "." in text and "/" in text:
+        for m in BARE_PAN_RE.finditer(text):
+            spans.append((m.start(1), m.end(1)))
+    if len(spans) > 1:
+        spans.sort()
+    return spans
+
+
+def _local_title_with_spans(
+    text: str,
+    url: str,
+    req_terms: tuple[str, ...],
+    norm_terms: tuple[str, ...],
+    spans: list[tuple[int, int]],
+    span_starts: list[int],
+    prefix_max_end: list[int],
+    span_pos_map: dict[str, int],
+    header_matches_kw: bool | None,
+    width: int = 300,
+) -> str | None:
+    pos = span_pos_map.get(url, -1)
     if pos < 0:
-        return None
+        pos = _find_url_pos(text, url)
+        if pos < 0:
+            return None
+    idx = bisect_left(span_starts, pos)
     prev_end = 0
-    for m in URL_RE.finditer(text, 0, pos):
-        prev_end = m.end()
+    if idx > 0:
+        cand_end = prefix_max_end[idx - 1]
+        if cand_end <= pos:
+            prev_end = cand_end
+        else:
+            for _s, e in spans[:idx]:
+                if e <= pos and e > prev_end:
+                    prev_end = e
     segment = text[prev_end:pos].strip(" \t\n:：-—|｜·,，、")
     if not segment or _is_filler(segment):
         return None
+    # 多镜像帖：第 2+ 条链接前只有短宣传提示且不含主题词，而消息头部包含全部主题词 → 回退消息头部
+    if prev_end > 0 and len(segment) <= 45 and req_terms and _PROMO_ONLY_CUE.search(segment):
+        norm_seg = matching_text(segment)
+        if not any(term_present_norm(norm_seg, t) for t in req_terms):
+            if header_matches_kw:
+                return None
+    return _fast_excerpt(segment, norm_terms, width) or None
+
+
+def local_title(text: str, url: str, kw: str, width: int = 300) -> str | None:
+    """取链接**紧邻的前文**作为它自己的标题，避免合集帖张冠李戴。"""
+    pos = _find_url_pos(text, url)
+    if pos < 0:
+        return None
+    spans = _all_link_spans(text[:pos])
+    prev_end = max((e for _, e in spans if e <= pos), default=0)
+    first_link_pos = spans[0][0] if spans else pos
+    segment = text[prev_end:pos].strip(" \t\n:：-—|｜·,，、")
+    if not segment or _is_filler(segment):
+        return None
+    if prev_end > 0 and len(segment) <= 45 and kw and _PROMO_ONLY_CUE.search(segment):
+        required = query_info(kw).required
+        if required and not any(term_present(segment, t) for t in required):
+            header = text[:first_link_pos]
+            if header and all(term_present(header, t) for t in required):
+                return None
     return excerpt(segment, kw, width) or None
 
 
@@ -94,28 +313,145 @@ def rows_to_hits(
 ) -> list[RawHit]:
     """将 TgIndex.search() 返回的行列表转为 RawHit 列表（供 adapters/ops/eval 共用）。
 
-    优先使用 `local_title_fn`（默认 `local_title`）提取链接紧邻前文；前文为空或全为
-    填充词时回退到围绕查询词的消息摘要。
+    优化：
+      1. 默认路径对每条消息仅扫描一次链接位置（O(M) 而非 O(M²)），按需跳过 BARE_PAN_RE；
+      2. 预解析查询词 + 惰性 fallback，避免每条消息重复 split / excerpt / OpenCC；
+      3. 剥离回退标题中残留的裸链接与末尾空网盘标签，同时保持完整返回全部链接的纯契约。
     """
-    title_fn = local_title_fn or local_title
+    use_fast = local_title_fn is None
+    req_terms = query_info(kw).required if kw else ()
+    has_cjk_req = bool(req_terms and any(_CJK_CHAR_RE.search(t) for t in req_terms))
+    raw_terms = (subject_terms(kw) or query_terms(kw)) if kw else []
+    norm_terms = tuple(nt for t in raw_terms if (nt := normalize_text(t)))
     hits: list[RawHit] = []
+
     for row in rows:
-        origin = f"https://t.me/{row['channel']}/{row['msg_id']}"
-        full_text = " ".join((row.get("text") or "").split())
-        fallback = excerpt(full_text, kw, 300) or None
-        posted = _parse_posted_at(row.get("posted_at"))
         links = row.get("links") or []
         if not links:
             continue
+        origin = f"https://t.me/{row['channel']}/{row['msg_id']}"
+        raw_text = row.get("text") or ""
+        if "\n" not in raw_text and "\r" not in raw_text and "\t" not in raw_text and "  " not in raw_text:
+            full_text = raw_text.strip()
+        else:
+            full_text = " ".join(raw_text.split())
+        posted = _parse_posted_at(row.get("posted_at"))
+        source = f"tg:{row['channel']}"
+        _fallback_cache: list[str | None] = []
+
+        def get_fallback() -> str | None:
+            if not _fallback_cache:
+                _fallback_cache.append(
+                    _fast_excerpt(_strip_embedded_urls(full_text, already_flat=True), norm_terms, 300) or None
+                )
+            return _fallback_cache[0]
+
+        if use_fast:
+            if len(links) == 1:
+                link = links[0]
+                url = (link or {}).get("url")
+                if not url:
+                    continue
+                pos = _find_url_pos(full_text, url)
+                title = None
+                if pos > 0:
+                    seg = full_text[:pos].strip(" \t\n:：-—|｜·,，、")
+                    if seg and not _is_filler(seg):
+                        # 中文查询遇到「纯英文短标题 + URL + 中文正文说明」（如 "Bayesian GAN https://arxiv... 本文讲采样"）：
+                        # 保留全文回退标题，避免丢失中文上下文后被跨语言豁免误留。
+                        if has_cjk_req and not _CJK_CHAR_RE.search(seg) and _CJK_CHAR_RE.search(full_text, pos):
+                            title = None
+                        else:
+                            if seg[-1] in _TRAIL_LABEL_LAST_CHARS or "http" in seg or "magnet:" in seg:
+                                seg = _strip_embedded_urls(seg, already_flat=True)
+                            title = _fast_excerpt(seg, norm_terms, 300) or None
+                title = title or get_fallback()
+                pwd = link.get("pwd")
+                if not pwd and ("?" in url or "#" in url or "&" in url):
+                    pwd = pwd_from_url(url)
+                hits.append(
+                    RawHit.fast_construct(
+                        source=source,
+                        kind="tg",
+                        url=url,
+                        pwd=pwd,
+                        title=title,
+                        shared_at=posted,
+                        origin=origin,
+                    )
+                )
+                continue
+
+            spans = _all_link_spans(full_text, expected_links=len(links))
+            span_starts = [s for s, _ in spans]
+            span_pos_map: dict[str, int] = {}
+            prefix_max_end: list[int] = []
+            cur_max = 0
+            for s, e in spans:
+                span_pos_map.setdefault(full_text[s:e], s)
+                if e > cur_max:
+                    cur_max = e
+                prefix_max_end.append(cur_max)
+            first_link_pos = spans[0][0] if spans else len(full_text)
+            header_matches_kw: bool | None = None
+            row_items: list[tuple[dict, str, str | None]] = []
+            for link in links:
+                url = (link or {}).get("url")
+                if not url:
+                    continue
+                if header_matches_kw is None and req_terms:
+                    header = full_text[:first_link_pos]
+                    if header:
+                        norm_header = matching_text(header)
+                        header_matches_kw = all(term_present_norm(norm_header, t) for t in req_terms)
+                    else:
+                        header_matches_kw = False
+                lt = _local_title_with_spans(
+                    full_text, url, req_terms, norm_terms, spans, span_starts,
+                    prefix_max_end, span_pos_map, header_matches_kw,
+                )
+                row_items.append((link, url, lt))
+
+            # 中文查询在多链接合集帖中防串台：若同一帖里有 ≥2 个独立局部标题且帖子含中文条目，
+            # 跳过同帖里其他纯英文无关条目的局部标题（如《刺客信条》合集混入 Raised.by.Wolves，
+            # 或电商合集混入 python / PS+AE），防止其借跨语言豁免漏进最终结果。
+            drop_ascii_siblings = False
+            if has_cjk_req and len(row_items) >= 2:
+                distinct_lt = {lt for _, _, lt in row_items if lt}
+                if len(distinct_lt) >= 2:
+                    drop_ascii_siblings = any(_CJK_CHAR_RE.search(lt) for lt in distinct_lt)
+
+            for link, url, lt in row_items:
+                if drop_ascii_siblings and lt and not _CJK_CHAR_RE.search(lt):
+                    continue
+                title = lt or get_fallback()
+                pwd = link.get("pwd")
+                if not pwd and ("?" in url or "#" in url or "&" in url):
+                    pwd = pwd_from_url(url)
+                hits.append(
+                    RawHit.fast_construct(
+                        source=source,
+                        kind="tg",
+                        url=url,
+                        pwd=pwd,
+                        title=title,
+                        shared_at=posted,
+                        origin=origin,
+                    )
+                )
+            continue
+
+        # 自定义 local_title_fn 兼容路径
+        fallback = get_fallback()
         for link in links:
             try:
                 url = (link or {}).get("url")
                 if not url:
                     continue
-                title = title_fn(full_text, url, kw) or fallback
+                title = local_title_fn(full_text, url, kw) or fallback
                 hits.append(
                     RawHit(
-                        source=f"tg:{row['channel']}",
+                        source=source,
                         kind="tg",
                         url=url,
                         pwd=(link.get("pwd") or pwd_from_url(url)),

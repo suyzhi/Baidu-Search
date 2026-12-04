@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -21,6 +22,43 @@ logger = get_logger(__name__)
 DEFAULT_DB = CACHE_DIR / "tg_index.sqlite3"
 _INITIAL_DEFAULT_DB = DEFAULT_DB
 _KEEP = object()  # mark_channel：保持原值
+
+# SQLite 性能 PRAGMA：128MB 页缓存 + 2GB 内存映射 I/O（15GB 索引热页零系统调用）
+_SQLITE_CACHE_KB = 131072
+_SQLITE_MMAP_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _apply_pragmas(
+    conn: sqlite3.Connection,
+    *,
+    read_only: bool,
+    busy_timeout_ms: int,
+    db_path: Path,
+) -> None:
+    conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+    for stmt in (
+        f"PRAGMA cache_size=-{_SQLITE_CACHE_KB}",
+        f"PRAGMA mmap_size={_SQLITE_MMAP_BYTES}",
+        "PRAGMA temp_store=MEMORY",
+    ):
+        try:
+            conn.execute(stmt)
+        except sqlite3.Error:
+            pass
+    if not read_only:
+        # 必须开启 recursive_triggers，确保任何 REPLACE 隐式删除都触发 tg_messages_ad，
+        # 避免 tg_fts 长期累积数百万幽灵文档。
+        try:
+            conn.execute("PRAGMA recursive_triggers=ON")
+        except sqlite3.Error:
+            pass
+        # WAL：launchd 每小时深挖一轮、一次写几十万行，rollback journal 下写事务期间
+        # Web 端的检索会被整段阻塞甚至报 database is locked。WAL 读写互不阻塞。
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error as exc:
+            logger.warning("TG 索引开启 WAL 失败（path=%s）：%s", db_path, exc)
+        conn.execute("PRAGMA synchronous=NORMAL")
 
 
 def _default_db() -> Path:
@@ -103,21 +141,24 @@ class TgIndex:
             self.conn = sqlite3.connect(
                 uri, uri=True, check_same_thread=False, timeout=self.busy_timeout_ms / 1000
             )
-            self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+            _apply_pragmas(
+                self.conn,
+                read_only=True,
+                busy_timeout_ms=self.busy_timeout_ms,
+                db_path=self.path,
+            )
             return
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(
             str(self.path), check_same_thread=False, timeout=self.busy_timeout_ms / 1000
         )
-        self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
-        # WAL：launchd 每小时深挖一轮、一次写几十万行，rollback journal 下写事务期间
-        # Web 端的检索会被整段阻塞甚至报 database is locked。WAL 读写互不阻塞。
-        try:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error as exc:
-            logger.warning("TG 索引开启 WAL 失败（path=%s）：%s", self.path, exc)
-        self.conn.execute("PRAGMA synchronous=NORMAL")
+        _apply_pragmas(
+            self.conn,
+            read_only=False,
+            busy_timeout_ms=self.busy_timeout_ms,
+            db_path=self.path,
+        )
         existed = (
             self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tg_messages'"
@@ -237,10 +278,18 @@ class TgIndex:
                 ngram_encode(m.text) if m.links else None,
             ))
         if rows:
+            # 用 ON CONFLICT DO UPDATE 原地更新，保持 rowid 不变并正确触发 tg_messages_au，
+            # 彻底根除 INSERT OR REPLACE 导致的 FTS5 幽灵文档膨胀。
             self.conn.executemany(
-                "INSERT OR REPLACE INTO tg_messages"
+                "INSERT INTO tg_messages"
                 " (channel, msg_id, posted_at, text, links, indexed_at, tokens)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(channel, msg_id) DO UPDATE SET"
+                "   posted_at = excluded.posted_at,"
+                "   text = excluded.text,"
+                "   links = excluded.links,"
+                "   indexed_at = excluded.indexed_at,"
+                "   tokens = excluded.tokens",
                 rows,
             )
             self.conn.commit()
@@ -277,12 +326,66 @@ class TgIndex:
             cur.commit()
 
         cur.execute("INSERT INTO tg_fts(tg_fts) VALUES('rebuild')")
+        cur.execute("INSERT INTO tg_fts(tg_fts) VALUES('optimize')")
         cur.executescript(_FTS_SCHEMA)  # 恢复触发器
         cur.execute("CREATE VIRTUAL TABLE IF NOT EXISTS tg_vocab USING fts5vocab('tg_fts','row')")
         self._set_meta("fts_built", "1")
         cur.commit()
         _text.reset_cache()
         return {"fts_docs": done}
+
+    def fts_health(self) -> dict:
+        """检查 FTS5 倒排索引的幽灵文档膨胀与分片碎片情况（毫秒级）。"""
+        fts_docs = 0
+        segments = 0
+        try:
+            row = self.conn.execute("SELECT COUNT(*) FROM tg_fts_docsize").fetchone()
+            fts_docs = int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            fts_docs = 0
+        try:
+            row = self.conn.execute("SELECT COUNT(DISTINCT segid) FROM tg_fts_idx").fetchone()
+            segments = int(row[0] or 0) if row else 0
+        except sqlite3.Error:
+            segments = 0
+        info = self.stats(fast=True)
+        total_docs = int(info.get("messages") or 0)
+        link_docs = int(info.get("messages_with_links") or 0)
+        # FTS5 external-content rebuild 会为 tg_messages 每行写入一条 docsize 槽位，
+        # 因此真正多余的幽灵文档数是 fts_docs 超出 tg_messages 总行数的部分。
+        orphan_docs = max(0, fts_docs - total_docs)
+        orphan_ratio = round(orphan_docs / fts_docs, 4) if fts_docs > 0 else 0.0
+        return {
+            "fts_docs": fts_docs,
+            "total_docs": total_docs,
+            "link_docs": link_docs,
+            "orphan_docs": orphan_docs,
+            "orphan_ratio": orphan_ratio,
+            "segments": segments,
+        }
+
+    def optimize_fts(self, *, rebuild: bool | None = None) -> dict:
+        """清理 FTS5 幽灵文档并合并分片，直接利用 tg_messages.tokens（纯 SQLite C 层重建）。"""
+        before = self.fts_health()
+        need_rebuild = (
+            bool(rebuild)
+            if rebuild is not None
+            else (before["orphan_docs"] > 1000 and before["orphan_ratio"] >= 0.10)
+        )
+        t0 = time.perf_counter()
+        if need_rebuild:
+            self.conn.execute("INSERT INTO tg_fts(tg_fts) VALUES('rebuild')")
+        self.conn.execute("INSERT INTO tg_fts(tg_fts) VALUES('optimize')")
+        self._set_meta("fts_built", "1")
+        self.conn.commit()
+        _text.reset_cache()
+        after = self.fts_health()
+        return {
+            "rebuilt": need_rebuild,
+            "seconds": round(time.perf_counter() - t0, 2),
+            "before": before,
+            "after": after,
+        }
 
     def mark_channel(
         self,
@@ -517,7 +620,7 @@ class TgIndex:
         return self._search_like(terms, subjects, limit)
 
     def _search_fts(self, terms: list[str], subjects: list[str], limit: int) -> list[dict] | None:
-        return _search.search_fts(self.conn, terms, subjects, limit)
+        return _search.search_fts(self.conn, terms, subjects, limit, db_path=self.path)
 
     def _search_like(self, terms: list[str], subjects: list[str], limit: int) -> list[dict]:
         return _search.search_like(self.conn, terms, subjects, limit)
@@ -594,4 +697,73 @@ class TgIndex:
         self.conn.close()
 
 
-__all__ = ["DEFAULT_DB", "TgIndex"]
+# ---- 只读连接池（复用 128MB 页缓存与 2GB mmap，按 (path, dev, ino) 隔离防测试串库）----
+_RO_POOL_LOCK = threading.Lock()
+_RO_POOL: dict[tuple[str, int, int], list[TgIndex]] = {}
+_RO_POOL_MAX_PER_DB = 4
+_RO_POOL_MAX_DBS = 4
+
+
+def _db_identity(path: Path) -> tuple[str, int, int]:
+    st = path.stat()
+    return (str(path.resolve()), int(st.st_dev), int(st.st_ino))
+
+
+def acquire_readonly(path: str | Path | None = None) -> tuple[TgIndex, tuple[str, int, int]]:
+    """借出一条预热好的只读 TgIndex 连接（调用方用完须归还给 release_readonly）。"""
+    target = Path(path) if path is not None else _default_db()
+    if not target.exists():
+        raise FileNotFoundError(target)
+    ident = _db_identity(target)
+    with _RO_POOL_LOCK:
+        bucket = _RO_POOL.get(ident)
+        if bucket:
+            return bucket.pop(), ident
+    return TgIndex(target, read_only=True), ident
+
+
+def release_readonly(index: TgIndex, ident: tuple[str, int, int], *, discard: bool = False) -> None:
+    """归还只读 TgIndex 连接；发生异常/中断或文件已替换时直接关闭。"""
+    if discard:
+        index.close()
+        return
+    try:
+        current = _db_identity(index.path)
+    except OSError:
+        index.close()
+        return
+    if current != ident:
+        index.close()
+        return
+    with _RO_POOL_LOCK:
+        if ident not in _RO_POOL and len(_RO_POOL) >= _RO_POOL_MAX_DBS:
+            oldest_key = next(iter(_RO_POOL))
+            for stale in _RO_POOL.pop(oldest_key, ()):
+                stale.close()
+        bucket = _RO_POOL.setdefault(ident, [])
+        if len(bucket) < _RO_POOL_MAX_PER_DB:
+            bucket.append(index)
+            return
+    index.close()
+
+
+def close_readonly_pool() -> None:
+    """关闭并清空全部缓存的只读连接（测试/重建索引前可调用）。"""
+    with _RO_POOL_LOCK:
+        items = list(_RO_POOL.values())
+        _RO_POOL.clear()
+    for bucket in items:
+        for idx in bucket:
+            try:
+                idx.close()
+            except sqlite3.Error:
+                pass
+
+
+__all__ = [
+    "DEFAULT_DB",
+    "TgIndex",
+    "acquire_readonly",
+    "close_readonly_pool",
+    "release_readonly",
+]

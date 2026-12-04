@@ -12,7 +12,8 @@
   const TYPES = [
     ['', '全部'], ['baidu', '百度网盘'], ['quark', '夸克'], ['aliyun', '阿里云盘'],
     ['115', '115'], ['xunlei', '迅雷'], ['tianyi', '天翼'], ['123', '123网盘'],
-    ['uc', 'UC'], ['pikpak', 'PikPak'], ['magnet', '磁力'], ['direct', '直链']
+    ['uc', 'UC'], ['pikpak', 'PikPak'], ['mobile', '移动云盘'], ['guangya', '光鸭'],
+    ['lanzou', '蓝奏云'], ['ctfile', '城通'], ['magnet', '磁力'], ['direct', '直链']
   ];
   const TYPE_LABELS = Object.fromEntries(TYPES);
   const SOURCE_LABELS = {

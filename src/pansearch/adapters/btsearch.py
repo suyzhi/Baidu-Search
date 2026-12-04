@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import asyncio
 import html as html_mod
+import json
 import re
 import urllib.parse
 
 import httpx
 
 from ..core.config import cfg_float, cfg_int
-from ..parsing.extract import extract_from_text, html_to_text, page_title
+from ..parsing.extract import extract_from_text, html_to_text, page_title, parse_time
 from ..core.models import RawHit
 from ..parsing.query import query_info, term_present
 from ..parsing.routing import classify
@@ -38,6 +39,8 @@ from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
 UA = DEFAULT_UA
+_ZERO_BTIH = "0" * 40
+_BTIH_HEX_RE = re.compile(r"^[A-Fa-f0-9]{40}$|^[A-Za-z2-7]{32}$")
 
 DEFAULT_SITES: list[dict] = [
     {
@@ -46,13 +49,13 @@ DEFAULT_SITES: list[dict] = [
         # 单站超时：nyaa 实测要 9.6s（偶发 504 还要重试一次）。
         # 12s 是"跑得完 + 不把整源预算吃光"的折中 —— 补搜那几遍会并发打它。
         "timeout": 12,
-        # audio-tool 也归进来：VST / 音源 / 采样包的 BT 发布大量在 nyaa
-        "verticals": ["anime", "movie", "music", "game", "software", "audio-tool"],
+        # audio-tool / asmr 也归进来：VST / 音源 / 采样包 / 音声的 BT 发布大量在 nyaa
+        "verticals": ["anime", "movie", "music", "game", "software", "audio-tool", "asmr"],
     },
     {
         "name": "dmhy",
         "search": "https://share.dmhy.org/topics/list?keyword={q}",
-        "verticals": ["anime", "music"],
+        "verticals": ["anime", "music", "asmr"],
     },
     {
         # 蜜柑计划：动画 BT，搜索页直出 41 条 magnet（实测 2026-09-21），零 Header。
@@ -62,11 +65,42 @@ DEFAULT_SITES: list[dict] = [
         "verticals": ["anime"],
     },
     {
-        # sukebei = nyaa 的成人分区。实测（2026-09-21）搜索页直出 magnet。
+        # Knaben 元磁力聚合（实测直出 100 条 magnet，覆盖 ASMR / VST 音源 / 影视 / 软件 / 游戏）
+        "name": "knaben",
+        "search": "https://knaben.org/search/{q}/0/1/seeders",
+        "timeout": 10,
+        "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
+    },
+    {
+        # SolidTorrents 公开 JSON API（直出 infohash + 标题，无需解析 HTML）
+        "name": "solidtorrents",
+        "search": "https://solidtorrents.to/api/v1/search?q={q}&category=all",
+        "format": "json",
+        "items_key": "results",
+        "hash_key": "infohash",
+        "title_key": "title",
+        "size_key": "size",
+        "timeout": 10,
+        "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
+    },
+    {
+        # APIBay (The Pirate Bay JSON API)：高召回磁力 JSON，实测覆盖软件 / 音源 / 影视 / ASMR
+        "name": "apibay",
+        "search": "https://apibay.org/q.php?q={q}",
+        "format": "json",
+        "items_key": "$",
+        "hash_key": "info_hash",
+        "title_key": "name",
+        "size_key": "size",
+        "timeout": 10,
+        "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
+    },
+    {
+        # sukebei = nyaa 的成人分区（含大量 R18 同人音声/ASMR）。实测搜索页直出 magnet。
         # 默认**开启**；要过滤用 pansearch search --sfw（见 config/sources.yaml 的 adult_sources）。
         "name": "sukebei",
         "search": "https://sukebei.nyaa.si/?f=0&c=0_0&q={q}",
-        "verticals": ["general", "anime", "movie"],
+        "verticals": ["general", "anime", "movie", "asmr"],
         "adult": True,
     },
 ]
@@ -158,7 +192,7 @@ class BtSearchAdapter(Adapter):
         self.concurrency = max(1, cfg_int(self.cfg, "concurrency", 3))
         self.page_timeout = cfg_float(self.cfg, "page_timeout", 12)
         self.page_concurrency = max(1, cfg_int(self.cfg, "page_concurrency", 4))
-        self.max_sites = cfg_int(self.cfg, "max_sites", 6)
+        self.max_sites = cfg_int(self.cfg, "max_sites", 8)
         # retries: 0 是 sources.yaml 里**真的写着**的值（"不重试：nyaa 的 504 重试会让
         # 单站从 12s 变成 24s"），原来写成 cfg.get("retries") or 1，于是那句配置一直是假的。
         self.retries = max(0, cfg_int(self.cfg, "retries", 1))
@@ -236,6 +270,11 @@ class BtSearchAdapter(Adapter):
         if resp is None or resp.status_code != 200:
             return []
 
+        if str(site.get("format") or "").lower() == "json":
+            hits = self._extract_json(resp.text, site, name, url)
+            publish_hits(hits)
+            return hits
+
         hits = self._extract(resp.text, name, url)
         publish_hits(hits)
 
@@ -305,6 +344,70 @@ class BtSearchAdapter(Adapter):
                     hit = hit.model_copy(update={"title": title})
             out.append(hit)
         return out
+
+    def _extract_json(self, body: str, site: dict, name: str, origin: str) -> list[RawHit]:
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return []
+        items_key = str(site.get("items_key") or "$")
+        if items_key == "$":
+            items = payload if isinstance(payload, list) else []
+        elif isinstance(payload, dict):
+            items = payload.get(items_key) or []
+        else:
+            items = []
+        hash_key = str(site.get("hash_key") or "infohash")
+        title_key = str(site.get("title_key") or "title")
+        size_key = str(site.get("size_key") or "size")
+        out: list[RawHit] = []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            ih = str(item.get(hash_key) or "").strip()
+            if not ih or ih == _ZERO_BTIH or not _BTIH_HEX_RE.fullmatch(ih):
+                continue
+            ih_low = ih.lower()
+            if ih_low in seen:
+                continue
+            seen.add(ih_low)
+            title = str(item.get(title_key) or "").strip()[:300] or None
+            if title and title.lower() == "no results returned":
+                continue
+            dn = f"&dn={urllib.parse.quote(title)}" if title else ""
+            magnet = f"magnet:?xt=urn:btih:{ih_low}{dn}"
+            raw_size = item.get(size_key)
+            size_str = _format_bt_size(raw_size)
+            shared_at = parse_time(item.get("imported") or item.get("added"))
+            out.append(
+                RawHit(
+                    source=f"bt:{name}",
+                    kind=self.kind,
+                    url=magnet,
+                    title=title,
+                    size=size_str,
+                    shared_at=shared_at,
+                    origin=origin,
+                )
+            )
+        return out
+
+
+def _format_bt_size(raw: object) -> str | None:
+    if raw in (None, "", 0, "0"):
+        return None
+    try:
+        n = float(raw)
+    except (TypeError, ValueError):
+        return str(raw).strip() or None
+    if n <= 0:
+        return None
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return None
 
 
 __all__ = ["BtSearchAdapter", "DEFAULT_SITES", "UA", "prepare_html", "row_titles"]
