@@ -24,7 +24,7 @@ from typing import Any
 import httpx
 
 from ..core.http import DEFAULT_UA
-from ..core.config import CONFIG_DIR, cfg_float, config_dir
+from ..core.config import CONFIG_DIR, cfg_float, cfg_int, config_dir
 from ..core.models import RawHit
 from ..parsing.extract import parse_time
 from ..parsing.routing import classify
@@ -32,7 +32,7 @@ from .base import Adapter, publish_hits, register
 
 UA = DEFAULT_UA
 _INITIAL_CONFIG_DIR = CONFIG_DIR
-_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
+_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_.$]+)\}")
 _TAG_RE = re.compile(r"<{tag}[^>]*>(.*?)</{tag}>", re.I | re.S)
 
 
@@ -93,20 +93,22 @@ def _html_items(text: str, cfg: dict) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     try:
-        rx = re.compile(pattern, re.I)
+        rx = re.compile(pattern, re.I | re.S)
     except re.error:
         return []
     for m in rx.finditer(text):
-        groups = [g for g in m.groups() if g]
+        groups = [g for g in m.groups() if g is not None]
         href = groups[0] if groups else m.group(0)
         base = str(cfg.get("base") or "")
         link = href if href.startswith(("http://", "https://")) else base + href
         if link in seen:
             continue
-        seen.add(link)
         raw_title = groups[1] if len(groups) >= 2 else m.group(0)
         title = re.sub(r"<[^>]+>", " ", raw_title)
         title = html_mod.unescape(" ".join(title.split()))[:300]
+        if len(groups) >= 2 and not title:
+            continue
+        seen.add(link)
         out.append((link, title))
     return out
 
@@ -160,7 +162,7 @@ def parse_items(text: str, cfg: dict) -> list[Any]:
     import json
 
     try:
-        data = json.loads(text)
+        data = json.loads(text, strict=False)
     except ValueError:
         return []
     return dig_list(data, items_path)
@@ -168,8 +170,9 @@ def parse_items(text: str, cfg: dict) -> list[Any]:
 
 def build_link(item: Any, cfg: dict) -> str | None:
     """从条目里取/拼出资源链接。"""
-    # XML 条目是**字符串块**，字段要用标签名再抽一次（dig 对字符串无效）
-    if isinstance(item, str):
+    fmt = str(cfg.get("format") or "json").lower()
+    # XML 条目是**字符串块**，字段要用标签名再抽一次；JSON 标量字符串条目支持 {$} 占位符
+    if isinstance(item, str) and (fmt == "xml" or (not cfg.get("link_template") and "<" in item)):
         link = _xml_field(item, cfg.get("link") or "")
         return link if link and link.startswith(("http://", "https://")) else None
 
@@ -179,7 +182,8 @@ def build_link(item: Any, cfg: dict) -> str | None:
 
         def sub(m: re.Match) -> str:
             nonlocal missing
-            val = dig(item, m.group(1))
+            key = m.group(1)
+            val = item if (key == "$" and isinstance(item, (str, int, float))) else dig(item, key)
             if val in (None, ""):
                 missing = True
                 return ""
@@ -195,8 +199,11 @@ def build_link(item: Any, cfg: dict) -> str | None:
 
 
 def build_title(item: Any, cfg: dict) -> str | None:
+    fmt = str(cfg.get("format") or "json").lower()
     if isinstance(item, str):
-        return _xml_field(item, cfg.get("title") or "")
+        if fmt == "xml" or (cfg.get("title") != "$" and "<" in item):
+            return _xml_field(item, cfg.get("title") or "")
+        return item.strip()[:300] or None
     paths: list[str] = []
     primary = cfg.get("title")
     if isinstance(primary, list):
@@ -341,15 +348,16 @@ class ApiSourcesAdapter(Adapter):
         base_source = f"api:{name}"
         nsfw_field = api.get("nsfw_field")
         date_field = api.get("date")
+        max_items = max(1, cfg_int(api, "max_items", 30))
         if str(api.get("format") or "").lower() == "html":
-            for link, title in _html_items(resp.text, api):
+            for link, title in _html_items(resp.text, api)[:max_items]:
                 if not link.startswith(("http://", "https://")):
                     continue
                 hits.append(RawHit(source=base_source, kind="api", url=link,
                                    title=title or None, origin=used_url))
             return publish_hits(hits)
 
-        for item in parse_items(resp.text, api):
+        for item in parse_items(resp.text, api)[:max_items]:
             link = build_link(item, api)
             if not link:
                 continue

@@ -127,12 +127,13 @@ async def test_btsearch_detail_page_applies_relevance_gate_and_cfg_float():
 # ---------------------------------------------------------------- 垂直路由
 def test_select_sites_follows_verticals():
     a = make_adapter()
-    # 音源（audio-tool）命中 nyaa + 三个全领域磁力聚合源；ASMR 命中含音声的站；设计类查询一个都不打
-    assert [s["name"] for s in a.select_sites("Omnisphere")] == [
-        "nyaa", "knaben", "solidtorrents", "apibay",
+    # 音源（audio-tool）命中 nyaa + 全领域磁力源；ASMR 命中含音声的站；设计类查询一个都不打
+    audio_names = [s["name"] for s in a.select_sites("Omnisphere")]
+    assert audio_names == [
+        "nyaa", "torrents_csv", "knaben", "solidtorrents", "apibay", "btdig",
     ]
     asmr_names = [s["name"] for s in a.select_sites("ASMR 耳かき")]
-    assert "nyaa" in asmr_names and "knaben" in asmr_names and "sukebei" in asmr_names
+    assert "nyaa" in asmr_names and "acgnx" in asmr_names and "knaben" in asmr_names and "sukebei" in asmr_names
     # "三体" 不含任何垂直领域特征词 → 走"全都打"的兜底分支，所以是全部站点；
     # 数量由 max_sites 兜底，不会因为加站而无限变慢。
     expected = {s["name"] for s in a.sites}
@@ -246,3 +247,76 @@ async def test_json_bt_apis_and_asmr_routing():
     assert "RJ254160" in (by_src["bt:apibay"].title or "")
     assert by_src["bt:apibay"].size == "800.0 MB"
     assert by_src["bt:solidtorrents"].size == "1.0 GB"
+
+
+async def test_bt_strict_filters_rss_torrents_csv_and_btdig_relevance():
+    """严格审查回归：0 做种死种、KMS/赌博/伪装 exe 垃圾种、DHT 串台噪声全部剔除，ACGNX RSS 正常抽取标题。"""
+    H3 = "8E4E8471B226E311EB7B3B77476EEC7834052DBD"
+    H4 = "9A4E8471B226E311EB7B3B77476EEC7834052AAA"
+    H5 = "AA4E8471B226E311EB7B3B77476EEC7834052BBB"
+    H6 = "BB4E8471B226E311EB7B3B77476EEC7834052CCC"
+
+    rss_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+    <rss><channel>
+      <item>
+        <title><![CDATA[[千夏字幕组] 葬送的芙莉莲 [1080p]]]></title>
+        <enclosure url="magnet:?xt=urn:btih:{H1}" length="2147483648" type="application/x-bittorrent" />
+        <pubDate>Thu, 04 Dec 2026 12:00:00 +0800</pubDate>
+      </item>
+      <item>
+        <title><![CDATA[澳门新葡京 棋牌 1xbet 葬送的芙莉莲]]></title>
+        <enclosure url="magnet:?xt=urn:btih:{H2}" length="1024" />
+      </item>
+    </channel></rss>"""
+
+    btdig_html = f"""<html><body><table>
+      <tr><td><a href="magnet:?xt=urn:btih:{H3}&amp;dn=Queen+Discography">M</a></td></tr>
+      <tr><td><a href="magnet:?xt=urn:btih:{H4}&amp;dn=The.Matrix.1999.1080p.BluRay">M</a></td></tr>
+    </table></body></html>"""
+
+    def strict_router(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "torrents-csv.test" in url:
+            return httpx.Response(200, json={
+                "torrents": [
+                    {"infohash": H1, "name": "KMS Matrix v7.0 (Activate Windows & Office) lifetime", "size_bytes": 28000000, "seeders": 9999},
+                    {"infohash": H2, "name": "The Matrix (1999) Dead Torrent", "size_bytes": 1000000, "seeders": 0},
+                    {"infohash": H5, "name": "The Matrix 4K.exe", "size_bytes": 500000, "seeders": 50},
+                    {"infohash": H6, "name": "The Matrix (1999) 1080p BluRay", "size_bytes": 2 * 1024**3, "seeders": 120},
+                ]
+            })
+        if "acgnx.test" in url:
+            return httpx.Response(200, text=rss_xml)
+        if "btdig.test" in url:
+            return httpx.Response(200, text=btdig_html)
+        return httpx.Response(404)
+
+    a = make_adapter(
+        max_sites=6,
+        sites=[
+            {
+                "name": "torrents_csv", "format": "json", "items_key": "torrents",
+                "hash_key": "infohash", "title_key": "name", "size_key": "size_bytes",
+                "seeders_key": "seeders", "min_seeders": 1,
+                "search": "https://torrents-csv.test/search?q={q}", "verticals": ["movie"],
+            },
+            {
+                "name": "btdig", "require_relevant": True,
+                "search": "https://btdig.test/search?q={q}", "verticals": ["movie"],
+            },
+            {
+                "name": "acgnx", "format": "rss",
+                "search": "https://acgnx.test/rss.xml?keyword={q}", "verticals": ["anime"],
+            },
+        ],
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(strict_router)) as client:
+        movie_hits = await a.search("Matrix 4K", client)
+        anime_hits = await a.search("葬送的芙莉莲 动漫", client)
+
+    movie_titles = [h.title for h in movie_hits]
+    assert movie_titles == ["The Matrix (1999) 1080p BluRay", "The.Matrix.1999.1080p.BluRay"]
+    assert len(anime_hits) == 1
+    assert anime_hits[0].title == "[千夏字幕组] 葬送的芙莉莲 [1080p]"
+    assert anime_hits[0].size == "2.0 GB"
+    assert anime_hits[0].shared_at is not None

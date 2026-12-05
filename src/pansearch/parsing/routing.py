@@ -21,6 +21,7 @@ VERTICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
         "电影", "影片", "蓝光", "原盘", "remux", "bdrip", "web-dl", "webdl",
         "1080p", "2160p", "4k", "hdr", "杜比", "dolby", "atmos", "美剧", "英剧",
         "韩剧", "日剧", "剧集", "连续剧", "电视剧", "纪录片", "综艺", "movie", "film",
+        "字幕", "中文字幕", "双语字幕", "特效字幕", "subtitle", "subtitles",
     ),
     "anime": (
         "动漫", "番剧", "新番", "漫画", "同人", "ova", "tva", "anime", "manga",
@@ -29,7 +30,7 @@ VERTICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
     "music": (
         "音乐", "专辑", "无损", "flac", "wav", "ape", "dsd", "hires", "歌曲",
         "单曲", "ost", "原声", "歌单", "演唱会", "专辑下载", "music", "album",
-        "hi-res", "mora",
+        "hi-res", "mora", "乐谱", "曲谱", "五线谱", "钢琴谱", "sheet music",
     ),
     "ebook": (
         "电子书", "小说", "图书", "书籍", "教程书", "pdf", "epub", "mobi", "azw3",
@@ -64,7 +65,7 @@ VERTICAL_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "design": (
         "素材", "模板", "psd", "笔刷", "字体", "设计", "ui", "icon", "mockup",
-        "预设", "调色", "ae 模板", "pr 模板", "素材包",
+        "预设", "调色", "ae 模板", "pr 模板", "素材包", "3d模型", "贴图", "材质", "pbr", "svg", "图标",
     ),
     "academic": (
         "论文", "文献", "sci", "sci-hub", "期刊", "arxiv", "知网", "万方",

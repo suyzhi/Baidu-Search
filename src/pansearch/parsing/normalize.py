@@ -79,6 +79,13 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("ctfile.net", PanType.CTFILE),
     ("545c.com", PanType.CTFILE),
     ("72k.us", PanType.CTFILE),
+    ("kdocs.cn", PanType.DOC),
+    ("docs.qq.com", PanType.DOC),
+    ("drive.google.com", PanType.GDRIVE),
+    ("1drv.ms", PanType.ONEDRIVE),
+    ("onedrive.live.com", PanType.ONEDRIVE),
+    ("mega.nz", PanType.MEGA),
+    ("mega.co.nz", PanType.MEGA),
     # 直链资源（API 来源）：文献 / 漫画 / ASMR / 公版书 / 开源软件 / 音频素材 / 影视直链。
     # 学术、漫画与 ASMR 爬页面基本爬不到（JS 渲染/反爬），但公开 API 能稳定返回结构化链接 ——
     # 把 config/apis.yaml 的活跃域名同步到这里，避免在 dedupe/extract 层被静默丢弃。
@@ -112,11 +119,34 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("doaj.org", PanType.DIRECT),
     ("yts.mx", PanType.DIRECT),
     ("yts.lt", PanType.DIRECT),
+    ("ambientcg.com", PanType.DIRECT),
+    ("sketchfab.com", PanType.DIRECT),
+    ("openverse.org", PanType.DIRECT),
+    ("commons.wikimedia.org", PanType.DIRECT),
+    ("icon-sets.iconify.design", PanType.DIRECT),
+    ("kitsu.io", PanType.DIRECT),
+    ("mangaupdates.com", PanType.DIRECT),
+    ("imslp.org", PanType.DIRECT),
+    ("ccmixter.org", PanType.DIRECT),
+    ("audius.co", PanType.DIRECT),
+    ("podcasts.apple.com", PanType.DIRECT),
+    ("wikibooks.org", PanType.DIRECT),
+    ("eric.ed.gov", PanType.DIRECT),
+    ("gitlab.com", PanType.DIRECT),
+    ("modrinth.com", PanType.DIRECT),
+    ("vndb.org", PanType.DIRECT),
+    ("assrt.net", PanType.DIRECT),
+    ("opensubtitles.org", PanType.DIRECT),
+    ("bgm.tv", PanType.DIRECT),
+    ("anilist.co", PanType.DIRECT),
+    ("flathub.org", PanType.DIRECT),
+    ("f-droid.org", PanType.DIRECT),
+    ("tvmaze.com", PanType.DIRECT),
     ("libgen.", PanType.DIRECT),
     ("sci-hub.", PanType.DIRECT),
 ]
-# 蓝奏云域名按单字母后缀轮换（lanzoub/c/e/f/g/h/i/j/k/l/m/n/o/p/q/s/t/u/v/w/x/y.com + woozooo.com）
-_LANZOU_HOST_RE = re.compile(r"(?:^|\.)(?:lanzou[a-z]|woozooo)\.com$", re.I)
+# 蓝奏云域名按单字母后缀轮换（含无后缀的 pan.lanzou.com / lanzou.com + lanzoub..z.com + woozooo.com）
+_LANZOU_HOST_RE = re.compile(r"(?:^|\.)(?:lanzou[a-z]?|woozooo)\.com$", re.I)
 _EXACT_HOST_MAP: dict[str, PanType] = {h: p for h, p in _HOST_RULES if not h.endswith(".")}
 _PREFIX_HOST_RULES: tuple[tuple[str, PanType], ...] = tuple(
     (h, p) for h, p in _HOST_RULES if h.endswith(".")
@@ -176,7 +206,9 @@ URL_RE = re.compile(
 # 于是这部分链接此前一条都抽不出来（实测某视频置顶评论里的百度链就是这样漏掉的）。
 # 只认已知网盘域名：放开成"任意域名/路径"会把 "www.bilibili.com/video/BV1xx"
 # 这类正文一起吞进来，噪声远大于收益。
-BARE_PAN_HOSTS = tuple(h for h, _ in _HOST_RULES if not h.endswith("."))
+BARE_PAN_HOSTS = tuple(
+    dict.fromkeys([*(h for h, _ in _HOST_RULES if not h.endswith(".")), "pan.lanzou.com"])
+)
 BARE_PAN_RE = re.compile(
     rf"(?<![\w.@/-])((?:{'|'.join(re.escape(h) for h in BARE_PAN_HOSTS)})/"
     r"[^\s\"'<>()（）【】「」『』《》，,、。；;：:！!？?\]\[{}|\\^`"
@@ -191,11 +223,18 @@ MAGNET_RE = re.compile(
     r"magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}(?:&[^\s\"'<>()（）【】「」『』《》，,、。；;\]\[]+)*",
     re.I,
 )
-# 需要"分享路径"校验的网盘类型（磁力/直链/未知类型不做这个判断）
+# 电驴链接：ed2k://|file|文件名|字节大小|32位MD4哈希|/
+ED2K_RE = re.compile(
+    r"ed2k://\|file\|[^|\s\"'<>]+\|\d+\|[A-Fa-f0-9]{32}\|(?:/|\|[^\s\"'<>]*/?)",
+    re.I,
+)
+_ED2K_HASH_RE = re.compile(r"\|file\|[^|]+\|\d+\|([A-Fa-f0-9]{32})\|", re.I)
+# 需要"分享路径"校验的网盘类型（磁力/电驴/直链/未知类型不做这个判断）
 _SHARE_TYPED = frozenset({
     PanType.BAIDU, PanType.QUARK, PanType.ALIYUN, PanType.XUNLEI,
     PanType.TIANYI, PanType.UC, PanType.P123, PanType.P115, PanType.PIKPAK,
     PanType.MOBILE, PanType.GUANGYA, PanType.LANZOU, PanType.CTFILE,
+    PanType.DOC, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA,
 })
 
 BAIDU_SURL_RE = re.compile(r"pan\.baidu\.com/s/([A-Za-z0-9_-]+)", re.I)
@@ -209,8 +248,19 @@ BAIDU_SURL_ENCODED_RE = re.compile(r"pan\.baidu\.com(?:%2F|/)s(?:%2F|/)([A-Za-z0
 _SHARE_PATH_RE = re.compile(r"^/(?:s|t|share)(?:/|$)", re.I)
 _MOBILE_PATH_RE = re.compile(r"^/(?:shareweb|link|w/i|m/i|m/s)(?:/|$)", re.I)
 _CTFILE_PATH_RE = re.compile(r"^/(?:f|d|dir|fs|file)/", re.I)
+_P123_CUSTOM_SHARE_RE = re.compile(r"^/[^/]+/[A-Za-z0-9_-]{6,}(?:/|$)")
 _LANZOU_SHARE_RE = re.compile(r"^/(?:tp/)?[A-Za-z0-9_-]{6,}(?:/|$)")
-_LANZOU_NON_SHARE = frozenset({"login", "account", "register", "about", "privacy", "terms"})
+_LANZOU_NON_SHARE = frozenset({"login", "account", "register", "about", "privacy", "terms", "mydisk"})
+_KDOCS_SHARE_RE = re.compile(r"^/l/[A-Za-z0-9_-]{6,}(?:/|$)")
+_DOCSQQ_SHARE_RE = re.compile(r"^/(?:doc|sheet|slide|mind|pdf|aio)/[A-Za-z0-9_-]{8,}(?:/|$)", re.I)
+_GDRIVE_SHARE_RE = re.compile(
+    r"^/(?:file/d/[A-Za-z0-9_-]{10,}|drive/(?:u/\d+/)?folders/[A-Za-z0-9_-]{10,})",
+    re.I,
+)
+_GDRIVE_QUERY_PATHS = frozenset({"/open", "/uc", "/folderview"})
+_ONEDRIVE_SHORT_RE = re.compile(r"^/[a-z]/(?:s!|c/)[A-Za-z0-9_!-]{8,}", re.I)
+_MEGA_SHARE_PATH_RE = re.compile(r"^/(?:file|folder)/[A-Za-z0-9_-]{6,}", re.I)
+_MEGA_ID_RE = re.compile(r"(?:/(?:file|folder)/|#F?!)([A-Za-z0-9_-]{6,})", re.I)
 
 
 def looks_like_share(pan_type: "PanType", url: str) -> bool:
@@ -223,17 +273,45 @@ def looks_like_share(pan_type: "PanType", url: str) -> bool:
         return True
     parsed = safe_urlsplit(url)
     path = parsed.path or ""
+    host = (parsed.hostname or "").lower()
+    if pan_type is PanType.DOC:
+        if host == "kdocs.cn" or host.endswith(".kdocs.cn"):
+            return bool(_KDOCS_SHARE_RE.match(path))
+        if host == "docs.qq.com" or host.endswith(".docs.qq.com"):
+            return bool(_DOCSQQ_SHARE_RE.match(path))
+        return False
+    if pan_type is PanType.GDRIVE:
+        if _GDRIVE_SHARE_RE.match(path):
+            return True
+        if path.rstrip("/").lower() in _GDRIVE_QUERY_PATHS:
+            qs = parse_qs(parsed.query)
+            return bool(qs.get("id"))
+        return False
+    if pan_type is PanType.ONEDRIVE:
+        if host == "1drv.ms" or host.endswith(".1drv.ms"):
+            return bool(_ONEDRIVE_SHORT_RE.match(path))
+        qs = parse_qs(parsed.query)
+        return any(k in qs for k in ("resid", "id", "redeem", "authkey")) or path.lower().startswith(("/redir", "/embed"))
+    if pan_type is PanType.MEGA:
+        if _MEGA_SHARE_PATH_RE.match(path):
+            return True
+        frag = parsed.fragment or ""
+        return bool(frag.startswith(("!", "F!")) and len(frag) >= 8)
     if _SHARE_PATH_RE.match(path) or "share" in path.lower():
         return True
     if pan_type is PanType.MOBILE:
         if _MOBILE_PATH_RE.match(path) or "linkid=" in (parsed.query or "").lower() or "w/i/" in (parsed.fragment or "").lower():
+            return True
+    elif pan_type is PanType.P123:
+        if ".share." in host and _P123_CUSTOM_SHARE_RE.match(path):
             return True
     elif pan_type is PanType.CTFILE:
         if _CTFILE_PATH_RE.match(path):
             return True
     elif pan_type is PanType.LANZOU:
         seg = path.strip("/").split("/", 1)[0].lower()
-        if seg and seg not in _LANZOU_NON_SHARE and _LANZOU_SHARE_RE.match(path):
+        base_seg = seg.split(".", 1)[0]
+        if seg and seg not in _LANZOU_NON_SHARE and base_seg not in _LANZOU_NON_SHARE and _LANZOU_SHARE_RE.match(path):
             return True
     if path.rstrip("/") == "" and not parsed.query:
         return False
@@ -263,8 +341,11 @@ def detect_pan_type(url: str) -> PanType:
     """从 URL 判断网盘类型。"""
     if not url:
         return PanType.OTHER
-    if url.startswith("magnet:"):
+    low_prefix = url[:7].lower()
+    if low_prefix == "magnet:":
         return PanType.MAGNET
+    if low_prefix == "ed2k://":
+        return PanType.ED2K
     return _pan_from_host(safe_hostname(url))
 
 
@@ -276,8 +357,11 @@ def fast_classify_url(url: str) -> tuple[PanType, str | None, str | None, str | 
     """
     if not url:
         return PanType.OTHER, None, None, None
-    if url.startswith("magnet:"):
+    low_prefix = url[:7].lower()
+    if low_prefix == "magnet:":
         return PanType.MAGNET, None, None, None
+    if low_prefix == "ed2k://":
+        return PanType.ED2K, None, None, None
     if (
         url.startswith(("https://", "http://"))
         and "?" not in url
@@ -291,7 +375,7 @@ def fast_classify_url(url: str) -> tuple[PanType, str | None, str | None, str | 
             if ":" not in raw_host and raw_host.isascii():
                 host = raw_host.lower()
                 pan = _pan_from_host(host)
-                if pan is PanType.OTHER or pan is PanType.BAIDU or pan is PanType.DIRECT:
+                if pan in (PanType.OTHER, PanType.BAIDU, PanType.DIRECT, PanType.MEGA, PanType.GDRIVE, PanType.ONEDRIVE):
                     return pan, None, None, None
                 path = url[slash:].rstrip("/")
                 if path:
@@ -388,9 +472,18 @@ def normalize_url(pan_type: PanType, url: str, surl: str | None, pwd: str | None
         return f"https://pan.baidu.com/s/{surl}"
     if pan_type is PanType.MAGNET:
         return _strip_magnet_dn(url)
+    if pan_type is PanType.ED2K:
+        return url
+    if pan_type is PanType.MEGA:
+        # Mega 的解密密钥位于 #fragment 中，归一化必须保留 fragment，否则链接不可打开
+        parsed = safe_urlsplit(url)
+        if parsed.scheme and parsed.netloc:
+            base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            return f"{base}#{parsed.fragment}" if parsed.fragment else base
+        return url
     # 常见干净 URL 快路径：无 query/fragment 时直接返回，省去 urlsplit
     if (
-        pan_type is not PanType.DIRECT
+        pan_type not in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE)
         and url.startswith(("https://", "http://"))
         and "?" not in url
         and "#" not in url
@@ -398,8 +491,8 @@ def normalize_url(pan_type: PanType, url: str, surl: str | None, pwd: str | None
         return url
     parsed = safe_urlsplit(url)
     if parsed.scheme and parsed.netloc:
-        if pan_type is PanType.DIRECT and parsed.query:
-            # 直链资源（如 PLOS ?id=... / libgen ?md5=...）的查询串即资源标识，不能截掉
+        if pan_type in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE) and parsed.query:
+            # 直链 / GDrive(?id=) / OneDrive(?resid=) 的查询串即资源标识，不能截掉
             return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{parsed.query}"
         # 去掉跟踪参数，保留路径
         return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -415,9 +508,19 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
         if m:
             return f"magnet:{m.group(1).lower()}"
         return f"magnet:{url}"
+    if pan_type is PanType.ED2K:
+        m = _ED2K_HASH_RE.search(url)
+        if m:
+            return f"ed2k:{m.group(1).lower()}"
+        return f"ed2k:{url}"
+    if pan_type is PanType.MEGA:
+        m = _MEGA_ID_RE.search(url)
+        if m:
+            return f"mega:{m.group(1)}"
+        return f"mega:{url}"
     # 常见干净网盘分享链接快路径（避免反复 urlsplit）
     if (
-        pan_type is not PanType.DIRECT
+        pan_type not in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE)
         and url.startswith(("https://", "http://"))
         and "?" not in url
         and "#" not in url
@@ -433,7 +536,14 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
                     return f"{pan_type.value}:{host.lower()}{path}"
     parsed = safe_urlsplit(url)
     path = parsed.path.rstrip("/")
-    if pan_type is PanType.DIRECT and parsed.hostname and parsed.query:
+    if pan_type is PanType.GDRIVE:
+        m_gd = re.search(r"/(?:file/d|folders)/([A-Za-z0-9_-]{10,})", path, re.I)
+        if m_gd:
+            return f"gdrive:{m_gd.group(1)}"
+        qs_id = (parse_qs(parsed.query).get("id") or [None])[0]
+        if qs_id:
+            return f"gdrive:{qs_id}"
+    if pan_type in (PanType.DIRECT, PanType.ONEDRIVE) and parsed.hostname and parsed.query:
         return f"{pan_type.value}:{parsed.hostname}{path}?{parsed.query}"
     if path:
         return f"{pan_type.value}:{parsed.hostname}{path}"

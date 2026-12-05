@@ -82,3 +82,29 @@ services:
       "ShareInfoInvalid": dead
     http:
       "400": not_found
+
+  lanzou:
+    enabled: true
+    qps: 4.0
+
+  doc:
+    enabled: true
+    qps: 5.0
+
+  mega:
+    enabled: true
+    qps: 4.0
+
+  gdrive:
+    enabled: true
+    qps: 4.0
+
+  magnet:
+    enabled: true
+    qps: 8.0
+    scrape_timeout: 3.5
+    min_trackers: 2
+    trackers:
+      - "http://tracker.opentrackr.org:1337/scrape"
+      - "http://nyaa.tracker.wf:7777/scrape"
+      - "http://open.tracker.cl:1337/scrape"

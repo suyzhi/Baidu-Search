@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..core.config import CACHE_DIR, tg_index_db_path
 from ..core.logging import get_logger
+from ..parsing.extract import extract_from_text
 from ..parsing.query import query_info, query_terms
 from . import search as _search
 from . import text as _text
@@ -111,7 +112,7 @@ CREATE TRIGGER IF NOT EXISTS tg_messages_ad AFTER DELETE ON tg_messages
 WHEN old.tokens IS NOT NULL BEGIN
     INSERT INTO tg_fts(tg_fts, rowid, tokens) VALUES ('delete', old.rowid, old.tokens);
 END;
-CREATE TRIGGER IF NOT EXISTS tg_messages_au AFTER UPDATE ON tg_messages BEGIN
+CREATE TRIGGER IF NOT EXISTS tg_messages_au AFTER UPDATE OF tokens ON tg_messages BEGIN
     INSERT INTO tg_fts(tg_fts, rowid, tokens)
         SELECT 'delete', old.rowid, old.tokens WHERE old.tokens IS NOT NULL;
     INSERT INTO tg_fts(rowid, tokens)
@@ -516,6 +517,145 @@ class TgIndex:
         if vacuum:
             self.conn.execute("VACUUM")
         return {"cleared": cleared, "vacuumed": vacuum}
+
+    def backfill_links(
+        self,
+        *,
+        needles: tuple[str, ...] = (
+            "kdocs.cn",
+            "docs.qq.com",
+            "drive.google.com",
+            "1drv.ms",
+            "onedrive.live.com",
+            "mega.nz",
+            "mega.co.nz",
+            "ed2k://",
+            "lanzou",
+            "woozooo.com",
+            "ctfile.",
+            "545c.com",
+            "72k.us",
+            "guangyapan.com",
+            "yun.139.com",
+            "caiyun.139.com",
+            "123pan.cn",
+            "123592.com",
+            "115vod.com",
+        ),
+        batch: int = 50000,
+    ) -> dict:
+        """按最新链接识别规则增量回填历史消息的 `links` 字段，不触发 FTS5 重建。"""
+        t0 = time.monotonic()
+        # 升级旧库触发器，确保仅更新 links 时不触发昂贵的 FTS5 删写
+        if self.fts_ready():
+            self.conn.executescript(
+                "DROP TRIGGER IF EXISTS tg_messages_au;"
+                "CREATE TRIGGER tg_messages_au AFTER UPDATE OF tokens ON tg_messages BEGIN"
+                " INSERT INTO tg_fts(tg_fts, rowid, tokens)"
+                "   SELECT 'delete', old.rowid, old.tokens WHERE old.tokens IS NOT NULL;"
+                " INSERT INTO tg_fts(rowid, tokens)"
+                "   SELECT new.rowid, new.tokens WHERE new.tokens IS NOT NULL;"
+                "END;"
+            )
+            self.conn.commit()
+
+        lower_needles = tuple(n.lower() for n in needles)
+        scanned = 0
+        updated = 0
+        activated = 0  # 从 links='[]' 激活为含链接的消息数
+        added_links = 0
+        channel_deltas: dict[str, int] = {}
+        last = 0
+        while True:
+            rows = self.conn.execute(
+                "SELECT rowid, channel, text, links, tokens FROM tg_messages"
+                " WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                (last, batch),
+            ).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            updates_links_only: list[tuple[str, int]] = []
+            updates_with_tokens: list[tuple[str, str, int]] = []
+            tokens_only: list[tuple[str, int]] = []
+            for rowid, channel, text, raw_links, raw_tokens in rows:
+                scanned += 1
+                if not text:
+                    continue
+                low = text.lower()
+                if not any(n in low for n in lower_needles):
+                    # 若某条已含链接的消息因早期回填漏填 tokens，也一并补齐进 FTS5
+                    if raw_tokens is None and raw_links and raw_links != "[]":
+                        tokens_only.append((ngram_encode(text), rowid))
+                    continue
+                hits = extract_from_text(text, source=f"tg:{channel}", kind="tg")
+                if not hits:
+                    if raw_tokens is None and raw_links and raw_links != "[]":
+                        tokens_only.append((ngram_encode(text), rowid))
+                    continue
+                try:
+                    existing = json.loads(raw_links) if raw_links and raw_links != "[]" else []
+                except ValueError:
+                    existing = []
+                if not isinstance(existing, list):
+                    existing = []
+                seen_urls = {
+                    str(item.get("url") or "")
+                    for item in existing
+                    if isinstance(item, dict) and item.get("url")
+                }
+                fresh = [
+                    {"url": h.url, "pwd": h.pwd}
+                    for h in hits
+                    if h.url and h.url not in seen_urls
+                ]
+                if not fresh:
+                    if raw_tokens is None and existing:
+                        tokens_only.append((ngram_encode(text), rowid))
+                    continue
+                was_empty = not existing
+                merged = existing + fresh
+                merged_json = json.dumps(merged, ensure_ascii=False)
+                if raw_tokens is None:
+                    updates_with_tokens.append((merged_json, ngram_encode(text), rowid))
+                else:
+                    updates_links_only.append((merged_json, rowid))
+                updated += 1
+                added_links += len(fresh)
+                if was_empty:
+                    activated += 1
+                    channel_deltas[channel] = channel_deltas.get(channel, 0) + 1
+            if updates_links_only:
+                self.conn.executemany(
+                    "UPDATE tg_messages SET links = ? WHERE rowid = ?", updates_links_only
+                )
+            if updates_with_tokens:
+                self.conn.executemany(
+                    "UPDATE tg_messages SET links = ?, tokens = ? WHERE rowid = ?",
+                    updates_with_tokens,
+                )
+            if tokens_only:
+                self.conn.executemany(
+                    "UPDATE tg_messages SET tokens = ? WHERE rowid = ?", tokens_only
+                )
+            if updates_links_only or updates_with_tokens or tokens_only:
+                self.conn.commit()
+
+        if channel_deltas:
+            for ch, delta in channel_deltas.items():
+                self.conn.execute(
+                    "UPDATE tg_channels SET link_count = COALESCE(link_count, 0) + ?"
+                    " WHERE channel = ?",
+                    (delta, ch),
+                )
+            self.conn.commit()
+        return {
+            "scanned": scanned,
+            "updated": updated,
+            "activated": activated,
+            "added_links": added_links,
+            "seconds": round(time.monotonic() - t0, 2),
+        }
 
     def normalize_channel_keys(self, known: list[str], *, force: bool = False) -> int:
         """把历史遗留的频道键（大小写/别名不一致）归并到配置里的标准名。

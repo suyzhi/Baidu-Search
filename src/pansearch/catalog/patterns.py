@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urljoin
 
-from ..parsing.normalize import MAGNET_RE, URL_RE, detect_pan_type
+from ..parsing.normalize import ED2K_RE, MAGNET_RE, URL_RE, detect_pan_type
 
 # 常见搜索 URL 模板，{q} 会被替换成 URL 编码后的查询词。
 # 覆盖 WordPress / Discuz / DedeCMS / 帝国CMS / 自研等常见形态。
@@ -248,6 +248,9 @@ def count_share_links(html: str) -> int:
             found.add(url)
     for m in MAGNET_RE.findall(html):
         found.add(m)
+    if "ed2k://" in html.lower():
+        for m in ED2K_RE.findall(html):
+            found.add(m)
     # 相对形式的文档链接（libgen / Gutenberg 等常给 /ebooks/xxx.epub 这种）
     for href in _HREF_RE.findall(html):
         if _DOC_EXT_RE.search(href):

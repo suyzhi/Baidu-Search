@@ -28,6 +28,8 @@ if [ ! -d "$SRC_DIR/.git" ]; then
   mkdir -p "$(dirname "$SRC_DIR")"
   git clone --depth 1 "$REPO" "$SRC_DIR"
 else
+  # 先还原上次构建自动打补丁改过的 main.go，避免 git pull 因冲突静默跳过新插件
+  git -C "$SRC_DIR" checkout -- main.go 2>/dev/null || true
   git -C "$SRC_DIR" pull --ff-only || true
 fi
 

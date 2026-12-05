@@ -16,6 +16,12 @@ from .normalize import (
 )
 
 
+_NO_PWD_TYPES = frozenset({
+    PanType.MAGNET, PanType.ED2K, PanType.DIRECT,
+    PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA,
+})
+
+
 def _pick_longer(a: str | None, b: str | None) -> str | None:
     if not a:
         return b
@@ -47,7 +53,7 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
                 continue
         pwd = hit.pwd
         if key is None:
-            if not pwd and pan_type not in (PanType.MAGNET, PanType.DIRECT):
+            if not pwd and pan_type not in _NO_PWD_TYPES:
                 if "?" in url or "#" in url or "&" in url:
                     pwd = pwd_from_url(url)
             if pan_type is PanType.BAIDU:

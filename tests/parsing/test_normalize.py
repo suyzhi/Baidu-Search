@@ -291,6 +291,7 @@ def test_new_pan_types_and_asmr_direct_hosts():
         ("https://pan.lanzouq.com/b0123abcd", PanType.LANZOU, True),
         ("https://url12.ctfile.com/f/123456-789012-abcd", PanType.CTFILE, True),
         ("https://www.123pan.cn/s/abc-xyz", PanType.P123, True),
+        ("https://1840976528.share.123pan.cn/123pan/cHCOTd-3dzP", PanType.P123, True),
         ("https://www.123592.com/s/abc-xyz", PanType.P123, True),
         ("https://115vod.com/s/sw12345", PanType.P115, True),
         ("https://asmr.one/work/RJ254160", PanType.DIRECT, True),
@@ -318,3 +319,44 @@ def test_new_pan_types_and_asmr_direct_hosts():
     assert set(pq.include_pans) == {PanType.MOBILE, PanType.GUANGYA, PanType.LANZOU, PanType.CTFILE}
     pq_cn = parse_query("软件 pan:移动,蓝奏,城通,光鸭")
     assert set(pq_cn.include_pans) == {PanType.MOBILE, PanType.LANZOU, PanType.CTFILE, PanType.GUANGYA}
+
+
+def test_lanzou_bare_domain_and_doc_overseas_ed2k_types():
+    from pansearch.parsing.extract import extract_from_text
+    from pansearch.parsing.normalize import fast_classify_url, looks_like_share
+    from pansearch.parsing.query import parse_query
+
+    cases = [
+        ("https://pan.lanzou.com/b44314", PanType.LANZOU, True),
+        ("https://www.kdocs.cn/l/souw8gzz7L5t", PanType.DOC, True),
+        ("https://docs.qq.com/sheet/DWFFJYWRkaVhScVhx", PanType.DOC, True),
+        ("https://docs.qq.com/form/page/DWFxxx", PanType.DOC, False),
+        ("https://drive.google.com/drive/folders/1GEtOZF9vtB_53w1PKn5Y7vaXDlt1z6AY", PanType.GDRIVE, True),
+        ("https://drive.google.com/file/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs/view", PanType.GDRIVE, True),
+        ("https://1drv.ms/u/s!Apkr97o6RyTXoETk7O3s6MIA-qs6", PanType.ONEDRIVE, True),
+        ("https://mega.nz/#F!UWJlgAIB!9FkN8nYV-d2yET1VE6HhUA", PanType.MEGA, True),
+        ("https://mega.nz/file/AbCdEfGh#SecretKey1234", PanType.MEGA, True),
+        ("ed2k://|file|Dune.2024.mkv|12345678|0123456789ABCDEF0123456789ABCDEF|/", PanType.ED2K, True),
+    ]
+    for url, expected, share_ok in cases:
+        assert detect_pan_type(url) is expected, url
+        assert looks_like_share(expected, url) is share_ok, url
+        pan, _surl, key, norm_url = fast_classify_url(url)
+        assert pan is expected, url
+        if key is not None:
+            assert key == resource_key(pan, url, None)
+            assert norm_url == normalize_url(pan, url, None, None)
+
+    # Mega 必须保留 #fragment 解密密钥
+    mega_u = "https://mega.nz/file/AbCdEfGh#SecretKey1234"
+    assert normalize_url(PanType.MEGA, mega_u, None, None) == mega_u
+    assert resource_key(PanType.MEGA, mega_u, None) == "mega:AbCdEfGh"
+
+    # ed2k 抽取与 MD4 去重键
+    txt = "老资源 ed2k://|file|Movie.mkv|999|0123456789ABCDEF0123456789ABCDEF|/ 和 pan.lanzou.com/b44314"
+    hits = extract_from_text(txt, source="test", kind="tg")
+    assert {detect_pan_type(h.url) for h in hits} == {PanType.ED2K, PanType.LANZOU}
+    assert resource_key(PanType.ED2K, hits[0].url, None) == "ed2k:0123456789abcdef0123456789abcdef"
+
+    pq = parse_query("资源 pan:doc,gdrive,onedrive,mega,ed2k")
+    assert set(pq.include_pans) == {PanType.DOC, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA, PanType.ED2K}

@@ -25,7 +25,10 @@ from ..parsing.query import normalize_text, subject_terms, term_present
 from .base import Adapter, register
 
 DEFAULT_INSTANCES = ["https://so.252035.xyz"]
-_NO_PWD_TYPES = frozenset({PanType.MAGNET, PanType.DIRECT})
+_NO_PWD_TYPES = frozenset({
+    PanType.MAGNET, PanType.ED2K, PanType.DIRECT,
+    PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA,
+})
 _BOGUS_PWD = frozenset({"none", "null", "true", "false"})
 _RAW_PWD_RE = re.compile(r"^[A-Za-z0-9]{4,8}$")
 

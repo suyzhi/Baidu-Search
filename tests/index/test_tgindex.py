@@ -682,3 +682,29 @@ def test_verify_cache_get_many_batch_lookup(tmp_path):
         assert batch[("k1", None)].status is Status.ALIVE
         assert batch[("k2", "abcd")].status is Status.DEAD
         assert vc.get_many([]) == {}
+
+
+def test_tgindex_backfill_links_activates_doc_lanzou_gdrive_mega_ed2k(tmp_path):
+    """增量回填把旧库里 links='[]' 的新识别网盘/文档/海外云盘/电驴激活，且不破坏 FTS5。"""
+    with TgIndex(tmp_path / "bf.sqlite3") as idx:
+        msgs = [
+            TgMessage("ch1", 1, "2026-10-01", "工具合集 https://www.kdocs.cn/l/souw8gzz7L5t", []),
+            TgMessage("ch1", 2, "2026-10-02", "蓝奏旧域 https://pan.lanzou.com/b44314", []),
+            TgMessage("ch1", 3, "2026-10-03", "电驴 ed2k://|file|Old.mkv|999|0123456789abcdef0123456789abcdef|/", []),
+            TgMessage("ch1", 4, "2026-10-04", "普通闲聊无链接", []),
+        ]
+        idx.upsert(msgs)
+        idx.mark_channel("ch1", newest=4, oldest=1, added=(4, 0))
+        assert idx.search("工具合集") == []
+
+        info = idx.backfill_links()
+        assert info["updated"] == 3
+        assert info["activated"] == 3
+        assert info["added_links"] == 3
+        assert idx.channel_state()["ch1"]["link_count"] == 3
+        assert len(idx.search("工具合集")) == 1
+        assert len(idx.search("蓝奏旧域")) == 1
+        assert len(idx.search("电驴")) == 1
+        # 幂等：重复执行不再重复写入
+        info2 = idx.backfill_links()
+        assert info2["updated"] == 0 and info2["added_links"] == 0

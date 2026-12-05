@@ -16,6 +16,11 @@ pan_priority:
   - guangya
   - lanzou
   - ctfile
+  - doc
+  - gdrive
+  - onedrive
+  - mega
+  - ed2k
   - magnet
 
 sources:
@@ -78,9 +83,9 @@ sources:
     deadline: 25
     # 主查询 + 补搜会让这个源跑 2~3 遍；限速 1.5 qps 会把它们串成 30s+，
     # 表现就是"整源超时、什么都没拿到"。放到 5 qps + 并发 8 让几遍并行跑。
-    concurrency: 8
-    rate_limit_qps: 5.0
-    max_sites: 7
+    concurrency: 10
+    rate_limit_qps: 6.0
+    max_sites: 10
     # 不重试：nyaa 的 504 重试会让单站从 12s 变成 24s，正好顶到整源预算上限，
     # 于是"所有站都被一个站的偶发抖动拖住"。宁可少一次重试，也不要整源被砍。
     retries: 0
@@ -195,11 +200,13 @@ sources:
       searxng: "http://127.0.0.1:8889/search?q={q}&format=json"
     templates:
       # 引擎不索引 pan.baidu.com/s 本身，但**索引"资源讨论页"**；
-      # 两条模板覆盖"结果页直接带链接"和"找到讨论页再跟进"。
-      # 去掉 'site:tieba.baidu.com {kw}'：它是 8 个引擎各发一次的固定成本，
-      # 而贴吧帖子本来就会被前两条模板带出来（bing/baidu 对中文资源词的召回里常有 tieba）。
-      - '{kw} 百度网盘'
+      # 两条模板同时覆盖百度/夸克/阿里网盘直出与讨论页跟进。
+      - '{kw} 百度网盘 OR 夸克网盘'
       - '{kw} 网盘 提取码 分享'
+    # 纯英文/ASCII 查询（如 Omnisphere / Serum / Inception / transformer）自动切英文资源模板
+    english_templates:
+      - '{kw} download OR magnet OR torrent'
+      - '{kw} 网盘 OR 夸克 OR 百度网盘'
 
 verify:
   enabled: true
@@ -266,6 +273,7 @@ adult_sources:
   - "bt:sukebei"       # sukebei.nyaa.si（nyaa 的成人分区）
   - "api:asmr_one:nsfw"  # asmr.one 标记为 nsfw=true 的同人音声（全年龄 ASMR 默认保留）
   - "api:dlsite_maniax"  # DLsite Maniax 成人向同人音声分区（全年龄 dlsite_home 默认保留）
+  - "api:dlsite_comic"   # DLsite 成人漫画分区（--sfw 下自动过滤）
 
 # 抓取阶段的整体截止时间（秒）：没单独配 deadline 的源用它。
 # 2026-09-22 按用户要求放宽到 25s：宁可多等几秒，也要让每个源跑完，

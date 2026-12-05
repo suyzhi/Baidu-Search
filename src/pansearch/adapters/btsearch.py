@@ -41,6 +41,47 @@ from .base import Adapter, publish_hits, register
 UA = DEFAULT_UA
 _ZERO_BTIH = "0" * 40
 _BTIH_HEX_RE = re.compile(r"^[A-Fa-f0-9]{40}$|^[A-Za-z2-7]{32}$")
+_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_RSS_ITEM_RE = re.compile(r"<item\b[^>]*>(.*?)</item>", re.I | re.S)
+_RSS_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.I | re.S)
+_RSS_PUBDATE_RE = re.compile(r"<pubDate\b[^>]*>(.*?)</pubDate>", re.I | re.S)
+_RSS_LENGTH_RE = re.compile(r'\blength=["\'](\d+)["\']', re.I)
+
+# 垃圾/诈骗/恶意种子标题过滤（严格审查）
+_BT_SPAM_RE = re.compile(
+    r"(?:"
+    r"1xbet|bet365|casino|pokerstars|slot\s*machine|"
+    r"博彩|棋牌|澳门新葡京|澳门威尼斯|威尼斯人|新葡京|刷单|裸聊|约炮|同城约|招嫖|网赚|兼职日结|"
+    r"read_?me_?for_?pass|password\.txt|pass\.txt|get_?password|survey_?free|"
+    r"no\s+results\s+returned"
+    r")",
+    re.I,
+)
+_BT_FAKE_EXEC_RE = re.compile(r"\.(?:exe|scr|bat|cmd|lnk|vbs|pif)(?:\b|$)", re.I)
+_BT_KMS_SPAM_RE = re.compile(r"\bkms\b.*\b(?:activat|lifetime|windows\s*&\s*office)\b", re.I)
+_EXEC_ALLOWED_VERTICALS = frozenset({"software", "game", "audio-tool"})
+
+
+def _is_junk_bt_title(title: str | None, kw: str = "", *, raw_size: object = None) -> bool:
+    """剔除 0 字节空种、赌博/色情引流广告、伪装 .exe 恶意种与无关 KMS 垃圾种。"""
+    if raw_size in (0, "0"):
+        return True
+    if not title:
+        return True
+    clean = " ".join(title.split()).strip()
+    if len(clean) < 2:
+        return True
+    if _BT_SPAM_RE.search(clean):
+        return True
+    q_low = (kw or "").lower()
+    if _BT_KMS_SPAM_RE.search(clean) and "kms" not in q_low and "activate" not in q_low and "激活" not in q_low:
+        return True
+    if _BT_FAKE_EXEC_RE.search(clean):
+        verticals = set(classify(kw))
+        if verticals and not (verticals & _EXEC_ALLOWED_VERTICALS):
+            return True
+    return False
+
 
 DEFAULT_SITES: list[dict] = [
     {
@@ -65,6 +106,28 @@ DEFAULT_SITES: list[dict] = [
         "verticals": ["anime"],
     },
     {
+        # 末日动漫资源库（ACGNX）：RSS XML 单次直出 50~100 条高质番剧/音乐/音声 magnet
+        "name": "acgnx",
+        "search": "https://www.acgnx.se/rss.xml?keyword={q}",
+        "format": "rss",
+        "timeout": 10,
+        "verticals": ["anime", "comic", "music", "asmr", "game"],
+    },
+    {
+        # Torrents-CSV：开源 JSON 磁力索引（含 RuTracker 音源/音乐/软件/电子书/影视），强制 seeders >= 1
+        "name": "torrents_csv",
+        "search": "https://torrents-csv.com/service/search?q={q}&size=25",
+        "format": "json",
+        "items_key": "torrents",
+        "hash_key": "infohash",
+        "title_key": "name",
+        "size_key": "size_bytes",
+        "seeders_key": "seeders",
+        "min_seeders": 1,
+        "timeout": 10,
+        "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
+    },
+    {
         # Knaben 元磁力聚合（实测直出 100 条 magnet，覆盖 ASMR / VST 音源 / 影视 / 软件 / 游戏）
         "name": "knaben",
         "search": "https://knaben.org/search/{q}/0/1/seeders",
@@ -72,7 +135,7 @@ DEFAULT_SITES: list[dict] = [
         "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
     },
     {
-        # SolidTorrents 公开 JSON API（直出 infohash + 标题，无需解析 HTML）
+        # SolidTorrents 公开 JSON API（直出 infohash + 标题，强制过滤 0 做种死种）
         "name": "solidtorrents",
         "search": "https://solidtorrents.to/api/v1/search?q={q}&category=all",
         "format": "json",
@@ -80,11 +143,13 @@ DEFAULT_SITES: list[dict] = [
         "hash_key": "infohash",
         "title_key": "title",
         "size_key": "size",
+        "seeders_key": "seeders",
+        "min_seeders": 1,
         "timeout": 10,
         "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
     },
     {
-        # APIBay (The Pirate Bay JSON API)：高召回磁力 JSON，实测覆盖软件 / 音源 / 影视 / ASMR
+        # APIBay (The Pirate Bay JSON API)：高召回磁力 JSON，强制过滤 0 做种死种
         "name": "apibay",
         "search": "https://apibay.org/q.php?q={q}",
         "format": "json",
@@ -92,8 +157,18 @@ DEFAULT_SITES: list[dict] = [
         "hash_key": "info_hash",
         "title_key": "name",
         "size_key": "size",
+        "seeders_key": "seeders",
+        "min_seeders": 1,
         "timeout": 10,
         "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "course", "general"],
+    },
+    {
+        # BTDig 全球 DHT 搜索：强制标题相关性闸门（过滤按包内文件误召回的噪音），下游走 MagnetVerifier 验活
+        "name": "btdig",
+        "search": "https://www.btdig.com/search?q={q}",
+        "timeout": 8,
+        "require_relevant": True,
+        "verticals": ["asmr", "audio-tool", "movie", "anime", "music", "game", "software", "ebook", "general"],
     },
     {
         # sukebei = nyaa 的成人分区（含大量 R18 同人音声/ASMR）。实测搜索页直出 magnet。
@@ -192,7 +267,7 @@ class BtSearchAdapter(Adapter):
         self.concurrency = max(1, cfg_int(self.cfg, "concurrency", 3))
         self.page_timeout = cfg_float(self.cfg, "page_timeout", 12)
         self.page_concurrency = max(1, cfg_int(self.cfg, "page_concurrency", 4))
-        self.max_sites = cfg_int(self.cfg, "max_sites", 8)
+        self.max_sites = cfg_int(self.cfg, "max_sites", 10)
         # retries: 0 是 sources.yaml 里**真的写着**的值（"不重试：nyaa 的 504 重试会让
         # 单站从 12s 变成 24s"），原来写成 cfg.get("retries") or 1，于是那句配置一直是假的。
         self.retries = max(0, cfg_int(self.cfg, "retries", 1))
@@ -270,12 +345,24 @@ class BtSearchAdapter(Adapter):
         if resp is None or resp.status_code != 200:
             return []
 
-        if str(site.get("format") or "").lower() == "json":
-            hits = self._extract_json(resp.text, site, name, url)
+        fmt = str(site.get("format") or "").lower()
+        require_rel = bool(site.get("require_relevant"))
+        if fmt == "json":
+            hits = self._extract_json(resp.text, site, name, url, kw)
+            if require_rel:
+                hits = [h for h in hits if self._relevant(h.title, kw)]
+            publish_hits(hits)
+            return hits
+        if fmt == "rss":
+            hits = self._extract_rss(resp.text, name, url, kw)
+            if require_rel:
+                hits = [h for h in hits if self._relevant(h.title, kw)]
             publish_hits(hits)
             return hits
 
-        hits = self._extract(resp.text, name, url)
+        hits = self._extract(resp.text, name, url, kw)
+        if require_rel:
+            hits = [h for h in hits if self._relevant(h.title, kw)]
         publish_hits(hits)
 
         # 第二阶段（只有配了 detail_re 的站需要）
@@ -327,7 +414,7 @@ class BtSearchAdapter(Adapter):
             return False
         return any(term_present(text, t) for t in terms)
 
-    def _extract(self, html: str, name: str, origin: str) -> list[RawHit]:
+    def _extract(self, html: str, name: str, origin: str, kw: str = "") -> list[RawHit]:
         prepared = prepare_html(html)
         rows = row_titles(prepared)
         hits = extract_from_text(prepared, source=f"bt:{name}", kind=self.kind, origin=origin)
@@ -342,10 +429,58 @@ class BtSearchAdapter(Adapter):
                 title = _magnet_title(hit.url) or (rows.get(btih) if btih else None)
                 if title:
                     hit = hit.model_copy(update={"title": title})
+            if hit.title and _is_junk_bt_title(hit.title, kw):
+                continue
             out.append(hit)
         return out
 
-    def _extract_json(self, body: str, site: dict, name: str, origin: str) -> list[RawHit]:
+    def _extract_rss(self, xml_text: str, name: str, origin: str, kw: str = "") -> list[RawHit]:
+        """解析 RSS XML 磁力源（如 ACGNX）：从每个 <item> 抽取标题、magnet、体积与发布时间。"""
+        out: list[RawHit] = []
+        seen: set[str] = set()
+        for m_item in _RSS_ITEM_RE.finditer(xml_text):
+            block = m_item.group(1)
+            m_title = _RSS_TITLE_RE.search(block)
+            raw_title = m_title.group(1) if m_title else ""
+            cd = _CDATA_RE.search(raw_title)
+            if cd:
+                raw_title = cd.group(1)
+            title = html_mod.unescape(_TAG_RE.sub("", raw_title)).strip()[:300] or None
+            prepared = prepare_html(block)
+            magnets = _MAGNET_ATTR_RE.findall(prepared)
+            if not magnets:
+                continue
+            magnet = html_mod.unescape(magnets[0])
+            btih = _magnet_btih(magnet)
+            if not btih or btih == _ZERO_BTIH or not _BTIH_HEX_RE.fullmatch(btih):
+                continue
+            if btih in seen:
+                continue
+            if not title:
+                title = _magnet_title(magnet)
+            m_len = _RSS_LENGTH_RE.search(block)
+            raw_size = m_len.group(1) if m_len else None
+            if _is_junk_bt_title(title, kw, raw_size=raw_size):
+                continue
+            seen.add(btih)
+            m_pub = _RSS_PUBDATE_RE.search(block)
+            shared_at = _parse_rss_date(m_pub.group(1)) if m_pub else None
+            out.append(
+                RawHit(
+                    source=f"bt:{name}",
+                    kind=self.kind,
+                    url=magnet,
+                    title=title,
+                    size=_format_bt_size(raw_size),
+                    shared_at=shared_at,
+                    origin=origin,
+                )
+            )
+        return out
+
+    def _extract_json(
+        self, body: str, site: dict, name: str, origin: str, kw: str = ""
+    ) -> list[RawHit]:
         try:
             payload = json.loads(body)
         except ValueError:
@@ -360,6 +495,8 @@ class BtSearchAdapter(Adapter):
         hash_key = str(site.get("hash_key") or "infohash")
         title_key = str(site.get("title_key") or "title")
         size_key = str(site.get("size_key") or "size")
+        seeders_key = str(site.get("seeders_key") or "")
+        min_seeders = cfg_int(site, "min_seeders", 0)
         out: list[RawHit] = []
         seen: set[str] = set()
         for item in items:
@@ -371,15 +508,21 @@ class BtSearchAdapter(Adapter):
             ih_low = ih.lower()
             if ih_low in seen:
                 continue
-            seen.add(ih_low)
+            if seeders_key and min_seeders > 0 and seeders_key in item and item[seeders_key] not in (None, ""):
+                try:
+                    if int(item[seeders_key]) < min_seeders:
+                        continue
+                except (TypeError, ValueError):
+                    pass
             title = str(item.get(title_key) or "").strip()[:300] or None
-            if title and title.lower() == "no results returned":
+            raw_size = item.get(size_key)
+            if _is_junk_bt_title(title, kw, raw_size=raw_size):
                 continue
+            seen.add(ih_low)
             dn = f"&dn={urllib.parse.quote(title)}" if title else ""
             magnet = f"magnet:?xt=urn:btih:{ih_low}{dn}"
-            raw_size = item.get(size_key)
             size_str = _format_bt_size(raw_size)
-            shared_at = parse_time(item.get("imported") or item.get("added"))
+            shared_at = parse_time(item.get("imported") or item.get("added") or item.get("created_unix"))
             out.append(
                 RawHit(
                     source=f"bt:{name}",
@@ -392,6 +535,18 @@ class BtSearchAdapter(Adapter):
                 )
             )
         return out
+
+
+def _parse_rss_date(raw: str | None):
+    if not raw:
+        return None
+    from email.utils import parsedate_to_datetime
+
+    s = html_mod.unescape(raw).strip()
+    try:
+        return parsedate_to_datetime(s)
+    except (TypeError, ValueError, IndexError):
+        return parse_time(s)
 
 
 def _format_bt_size(raw: object) -> str | None:

@@ -14,7 +14,7 @@ from pathlib import Path
 from ..core.config import CONFIG_DIR, config_dir
 from ..core.models import RawHit
 from ..parsing.extract import excerpt, extract_from_text, html_to_text
-from ..parsing.normalize import BARE_PAN_RE, MAGNET_RE, URL_RE, detect_pan_type, pwd_from_url
+from ..parsing.normalize import BARE_PAN_RE, ED2K_RE, MAGNET_RE, URL_RE, detect_pan_type, pwd_from_url
 from ..parsing.query import (
     matching_text,
     normalize_text,
@@ -70,7 +70,7 @@ _FILLER_CJK_CHARS = frozenset(
     "蓝奏城通磁力分享打开主链备镜像通道路档丢"
 )
 _EMBEDDED_LINK_RE = re.compile(
-    r"(?:https?://\S+|magnet:\?\S+)"
+    r"(?:https?://\S+|magnet:\?\S+|ed2k://\S+)"
 )
 _TRAIL_EMPTY_LABEL_ONE_RE = re.compile(
     r"[\s✅🔗📌👉👇]*(?:链接|地址|百度网盘|夸克网盘|阿里云盘|迅雷云盘|天翼云盘|移动云盘|光鸭云盘|115网盘|123网盘|夸克|百度|阿里|迅雷|天翼)\s*[:：]?$"
@@ -238,6 +238,9 @@ def _all_link_spans(text: str, *, expected_links: int = 0) -> list[tuple[int, in
             spans.append((m.start(), m.end()))
     if "magnet:" in text:
         for m in MAGNET_RE.finditer(text):
+            spans.append((m.start(), m.end()))
+    if "ed2k://" in text.lower():
+        for m in ED2K_RE.finditer(text):
             spans.append((m.start(), m.end()))
     if (expected_links <= 0 or len(spans) < expected_links) and "." in text and "/" in text:
         for m in BARE_PAN_RE.finditer(text):

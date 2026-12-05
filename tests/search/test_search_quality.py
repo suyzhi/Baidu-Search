@@ -334,6 +334,31 @@ async def test_websearch_searxng_json_page_title_gate_and_cooldown():
     assert sum(1 for u in requests if "limited.test" in u) == 1, "429 冷却状态必须跨调用保持"
 
 
+async def test_websearch_english_templates_and_searxng_vertical_categories():
+    from pansearch.adapters.websearch import WebSearchAdapter
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, headers={"content-type": "application/json"}, json={"results": []})
+
+    adapter = WebSearchAdapter({
+        "engines": {"searxng": "http://searx.test/search?q={q}&format=json"},
+        "templates": ["{kw} 百度网盘"],
+        "english_templates": ["{kw} download"],
+        "rate_limit_qps": 0,
+        "fetch_result_pages": False,
+    })
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await adapter.search("quantum physics", client)
+        await adapter.search("周杰伦 无损", client)
+
+    assert len(seen) == 2
+    assert "download" in seen[0] and "categories=general%2Cfiles%2Cscience" in seen[0]
+    assert "%E7%99%BE%E5%BA%A6%E7%BD%91%E7%9B%98" in seen[1] and "categories=general%2Cfiles%2Cmusic" in seen[1]
+
+
 # ---------------------------------------------------------------- Telegram 适配器
 async def test_telegram_read_only_missing_db_and_exports(tmp_path, monkeypatch):
     import pansearch.adapters.telegram as tg_mod

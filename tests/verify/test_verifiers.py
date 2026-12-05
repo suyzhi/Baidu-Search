@@ -191,7 +191,7 @@ async def test_tianyi_not_found(tmp_path):
         "https://pan.xunlei.com/s/VNshhdg5bL3QO86-DzVEgWRmA1",
         "https://drive.uc.cn/s/2a34f32e45584",
         "https://123pan.com/s/dU7jjv-obUHA",
-        "magnet:?xt=urn:btih:abc123",
+        "ed2k://|file|Demo.mkv|123456|0123456789abcdef0123456789abcdef|/",
     ],
 )
 async def test_unsupported_pans_are_not_claimed_alive(tmp_path, url):
@@ -214,10 +214,100 @@ def test_supports_matrix(tmp_path):
     assert pool.supports(PanType.ALIYUN)
     assert pool.supports(PanType.P115)
     assert pool.supports(PanType.TIANYI)
+    assert pool.supports(PanType.LANZOU)
+    assert pool.supports(PanType.DOC)
+    assert pool.supports(PanType.MEGA)
+    assert pool.supports(PanType.GDRIVE)
+    assert pool.supports(PanType.MAGNET)
     assert not pool.supports(PanType.XUNLEI)
     assert not pool.supports(PanType.UC)
     assert not pool.supports(PanType.P123)
-    assert not pool.supports(PanType.MAGNET)
+    assert not pool.supports(PanType.ED2K)
+
+
+async def test_new_verifiers_magnet_lanzou_doc_mega_gdrive(tmp_path):
+    """新增 5 个验活器：磁力 BEP-48 HTTP scrape / 蓝奏云 / 金山文档 / Mega / Google Drive。"""
+    live_hash = bytes.fromhex("2770fe270845674966e184be60ed1be0fe494f3a")
+    dead_hash = bytes.fromhex("1111111111111111111111111111111111111111")
+    bencode_live = b"d5:filesd20:" + live_hash + b"d8:completei42e10:downloadedi100e10:incompletei7eeee"
+    bencode_empty = b"d5:filesdee"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/scrape" in url:
+            if "2770" in url.lower() or "%27p%fe" in url.lower():
+                return httpx.Response(200, content=bencode_live)
+            return httpx.Response(200, content=bencode_empty)
+        if "lanzou" in url:
+            if "dead999" in url:
+                return httpx.Response(200, text="<html><body>文件取消分享了</body></html>")
+            return httpx.Response(200, text="<html><title>工具包.zip - 蓝奏云</title><body>fn?</body></html>")
+        if "drive.kdocs.cn/api/v5/links/" in url:
+            if "alive123" in url:
+                return httpx.Response(200, json={"fileinfo": {"fname": "合集目录.ksheet", "fsize": 2048}})
+            return httpx.Response(404, json={"result": "ok"})
+        if "g.api.mega.co.nz" in url:
+            if "n=FOLDEROK" in url:
+                return httpx.Response(200, json=[{"f": [{"h": "abc"}]}])
+            return httpx.Response(200, json=[-9])
+        if "drive.google.com" in url:
+            if "1GoodDriveId00001" in url:
+                return httpx.Response(200, text="<html><title>Paper.pdf - Google Drive</title>_DRIVE_VIEWER</html>")
+            return httpx.Response(404, text="<html><title>Page Not Found</title></html>")
+        return httpx.Response(404)
+
+    cache = VerifyCache(tmp_path / "new_v.sqlite3")
+    pool = VerifierPool(
+        cfg={
+            "cache_ttl_hours": 6,
+            "retries": 0,
+            "concurrency": 4,
+            "timeout": 5,
+            "services": {
+                "magnet": {"qps": 0, "min_trackers": 2},
+                "lanzou": {"qps": 0},
+                "doc": {"qps": 0},
+                "mega": {"qps": 0},
+                "gdrive": {"qps": 0},
+            },
+        },
+        cache=cache,
+    )
+    try:
+        # 1. Magnet live -> ALIVE with seeder note; dead -> DEAD (NOT in permanent dead_links!)
+        m_live = make_resource("magnet:?xt=urn:btih:2770fe270845674966e184be60ed1be0fe494f3a")
+        out_ml = await run_with(pool, handler, m_live)
+        assert out_ml.status is Status.ALIVE and "做种 42" in (out_ml.note or "")
+
+        m_dead = make_resource("magnet:?xt=urn:btih:1111111111111111111111111111111111111111")
+        out_md = await run_with(pool, handler, m_dead)
+        assert out_md.status is Status.DEAD
+        assert cache.is_dead(m_dead.key) is False  # 0 做种磁力绝不写永久 dead_links
+
+        # 2. Lanzou live / dead
+        lz_ok = make_resource("https://pan.lanzou.com/b44314")
+        assert (await run_with(pool, handler, lz_ok)).status is Status.ALIVE
+        assert lz_ok.title == "工具包.zip"
+        assert (await run_with(pool, handler, make_resource("https://wwi.lanzout.com/dead999"))).status is Status.NOT_FOUND
+
+        # 3. KDocs live / dead + Docs.QQ unsupported
+        kd_ok = make_resource("https://www.kdocs.cn/l/alive123")
+        out_kd = await run_with(pool, handler, kd_ok)
+        assert out_kd.status is Status.ALIVE and kd_ok.title == "合集目录.ksheet" and kd_ok.size == "2 KB"
+        assert (await run_with(pool, handler, make_resource("https://www.kdocs.cn/l/dead9999"))).status is Status.NOT_FOUND
+        assert (await run_with(pool, handler, make_resource("https://docs.qq.com/sheet/DWFFJYWRkaVhScVhx"))).status is Status.UNSUPPORTED
+
+        # 4. Mega folder live / file not found
+        assert (await run_with(pool, handler, make_resource("https://mega.nz/#F!FOLDEROK!secretkey"))).status is Status.ALIVE
+        assert (await run_with(pool, handler, make_resource("https://mega.nz/file/BADFILE1#secretkey"))).status is Status.NOT_FOUND
+
+        # 5. Google Drive live / not found
+        gd_ok = make_resource("https://drive.google.com/file/d/1GoodDriveId00001/view")
+        assert (await run_with(pool, handler, gd_ok)).status is Status.ALIVE
+        assert gd_ok.title == "Paper.pdf"
+        assert (await run_with(pool, handler, make_resource("https://drive.google.com/file/d/1BadDriveId99999/view"))).status is Status.NOT_FOUND
+    finally:
+        cache.close()
 
 
 # ---------------------------------------------------------------- 剔除失效

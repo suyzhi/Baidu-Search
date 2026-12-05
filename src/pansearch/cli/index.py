@@ -187,6 +187,19 @@ def index_optimize(
     )
 
 
+@index_app.command("backfill-links")
+def index_backfill_links() -> None:
+    """按最新网盘/在线文档/海外云盘/电驴识别规则回填存量消息链接（不重建 FTS5）。"""
+    with TgIndex() as index:
+        with console.status("[cyan]正在回填历史消息链接…[/cyan]"):
+            info = index.backfill_links()
+    console.print(
+        f"[green]完成[/green]（{info['seconds']:.1f}s）：扫描 {info['scanned']} 条 ｜ "
+        f"更新 {info['updated']} 条消息（新激活 {info['activated']} 条原无链消息）｜ "
+        f"新增链接 [bold]{info['added_links']}[/bold] 条"
+    )
+
+
 @index_app.command("stats")
 def index_stats(
     fast: bool = typer.Option(False, "--fast", help="走 O(channels) 快速统计，跳过全表扫描"),

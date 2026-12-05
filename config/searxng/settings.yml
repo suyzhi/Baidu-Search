@@ -18,5 +18,73 @@ search:
     - json
   safe_search: 0
   autocomplete: ""
+  default_lang: "all"
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 10.0
+  pool_connections: 100
+  pool_maxsize: 20
+engines:
+  # 通用搜索：打开直连常被 429/403 的高价值引擎
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: baidu
+    disabled: false
+  - name: 360search
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
+  # files 分类：电子书影子库 + 磁力聚合（直连多被 Cloudflare/403 挡死，借 SearXNG 补齐）
+  - name: annas archive
+    disabled: false
+  - name: library genesis
+    disabled: false
+  - name: nyaa
+    disabled: false
+  - name: 1337x
+    disabled: false
+  - name: piratebay
+    disabled: false
+  - name: solidtorrents
+    disabled: false
+  - name: bt4g
+    disabled: false
+  # science 分类：学术论文（含直连 429 的 Google Scholar / Semantic Scholar）
+  - name: google scholar
+    disabled: false
+  - name: semantic scholar
+    disabled: false
+  - name: arxiv
+    disabled: false
+  - name: europepmc
+    disabled: false
+  - name: pubmed
+    disabled: false
+  - name: crossref
+    disabled: false
+  - name: openalex
+    disabled: false
+  # music 分类：独立音乐与音频
+  - name: bandcamp
+    disabled: false
+  - name: soundcloud
+    disabled: false
+  - name: mixcloud
+    disabled: false
+  # it 分类：开源代码与 AI 模型/数据集
+  - name: github
+    disabled: false
+  - name: gitlab
+    disabled: false
+  - name: huggingface
+    disabled: false
+  - name: huggingface datasets
+    disabled: false
 ui:
   static_use_hash: true

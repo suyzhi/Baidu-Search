@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import urllib.parse
 from urllib.parse import urlparse
@@ -28,6 +29,7 @@ from ..parsing.extract import extract_from_text, html_to_text, page_title
 from ..core.models import RawHit
 from ..parsing.normalize import URL_RE
 from ..parsing.query import query_info, term_present
+from ..parsing.routing import classify
 from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
@@ -42,10 +44,29 @@ DEFAULT_ENGINES = {
 }
 
 DEFAULT_TEMPLATES = [
-    "site:pan.baidu.com/s {kw}",
-    '"{kw}" 百度网盘 提取码',
-    '"{kw}" 百度网盘 下载 提取码',
+    "{kw} 百度网盘 OR 夸克网盘",
+    "{kw} 网盘 提取码 分享",
 ]
+
+DEFAULT_ENGLISH_TEMPLATES = [
+    "{kw} download OR torrent OR magnet",
+    "{kw} 百度网盘 OR 夸克网盘 OR drive",
+]
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _searxng_categories(kw: str) -> str:
+    """按查询垂类为自建 SearXNG 附带专用引擎分类（files/science/music/it）。"""
+    verticals = set(classify(kw))
+    cats = ["general", "files"]
+    if verticals & {"academic"}:
+        cats.append("science")
+    if verticals & {"music", "audio-tool", "asmr"}:
+        cats.append("music")
+    if verticals & {"software", "course"}:
+        cats.append("it")
+    return ",".join(cats)
 
 UA = DEFAULT_UA
 
@@ -108,6 +129,19 @@ class WebSearchAdapter(Adapter):
     def templates(self) -> list[str]:
         return self.cfg.get("templates") or DEFAULT_TEMPLATES
 
+    @property
+    def english_templates(self) -> list[str]:
+        return self.cfg.get("english_templates") or []
+
+    def select_templates(self, kw: str) -> list[str]:
+        """纯英文/ASCII 查询优先走英文资源模板，中文查询走中文网盘模板。"""
+        if kw and not _CJK_RE.search(kw):
+            if self.english_templates:
+                return self.english_templates
+            if "templates" not in self.cfg:
+                return DEFAULT_ENGLISH_TEMPLATES
+        return self.templates
+
     def __init__(self, cfg: dict | None = None):
         super().__init__(cfg)
         qps = cfg_float(self.cfg, "rate_limit_qps", 0.5)
@@ -122,10 +156,11 @@ class WebSearchAdapter(Adapter):
         self._cooldown_until: dict[str, float] = {}
 
     async def search(self, kw: str, client: httpx.AsyncClient) -> list[RawHit]:
+        active_templates = self.select_templates(kw)
         jobs = [
             self._one(engine, url_tmpl, template, kw, client)
             for engine, url_tmpl in self.engines.items()
-            for template in self.templates
+            for template in active_templates
         ]
         results = await asyncio.gather(*jobs, return_exceptions=True)
 
@@ -174,6 +209,10 @@ class WebSearchAdapter(Adapter):
         query = template.format(kw=kw)
         url = url_tmpl.format(q=urllib.parse.quote(query))
         wants_json = "format=json" in url.lower()
+        if wants_json and "categories=" not in url.lower():
+            cats = _searxng_categories(kw)
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}categories={urllib.parse.quote(cats)}"
 
         async with self.sem:
             await self.limiters[engine].acquire()

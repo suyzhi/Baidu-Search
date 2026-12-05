@@ -208,12 +208,14 @@ apis:
     title: title
     link_template: "https://europepmc.org/article/{source}/{id}"
 
-  # 中文公版书/古籍全文检索（维基文库）。实测 "论语" 命中 6 条。
+  # 中文公版书/古籍全文检索（维基文库）。必须带合规 Bot UA，浏览器 UA 会被 Wikimedia 429。
   - name: wikisource_zh
     vertical: ebook
     enabled: true
     weight: 0.6
-    url: "https://zh.wikisource.org/w/api.php?action=query&list=search&srsearch={q}&format=json"
+    headers:
+      User-Agent: "pansearch/1.0 (https://github.com/pansearch; open-source search tool)"
+    url: "https://zh.wikisource.org/w/api.php?action=query&list=search&srsearch={q}&format=json&srlimit=20"
     format: json
     items: query.search
     title: title
@@ -410,3 +412,229 @@ apis:
     items: response.docs
     title: title_s
     link: uri_s
+
+  # ---- 2026-12-05 薄弱垂类 API 补齐（全部逐一实测 HTTP 200 免 Key 并校验字段路径）----
+  # Design（3D 模型 / CC0 PBR 贴图 / CC 图片 / 公版媒体 / SVG 图标）
+  - name: ambientcg
+    vertical: design
+    enabled: true
+    weight: 0.7
+    url: "https://ambientcg.com/api/v2/full_json?q={q}&limit=20"
+    format: json
+    items: foundAssets
+    title: assetId
+    link: shortLink
+
+  - name: sketchfab
+    vertical: design
+    enabled: true
+    weight: 0.7
+    url: "https://api.sketchfab.com/v3/search?type=models&q={q}&downloadable=true&count=20"
+    format: json
+    items: results
+    title: name
+    link: viewerUrl
+
+  - name: openverse_img
+    vertical: design
+    enabled: true
+    weight: 0.65
+    url: "https://api.openverse.org/v1/images/?q={q}&page_size=20"
+    format: json
+    items: results
+    title: title
+    link: foreign_landing_url
+
+  - name: wikimedia_commons
+    vertical: design
+    enabled: true
+    weight: 0.65
+    headers:
+      User-Agent: "pansearch/1.0 (https://github.com/pansearch; open-source search tool)"
+    url: "https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch={q}&srnamespace=6&format=json&srlimit=20"
+    format: json
+    items: query.search
+    title: title
+    link_template: "https://commons.wikimedia.org/wiki/{title}"
+
+  - name: iconify
+    vertical: design
+    enabled: true
+    weight: 0.6
+    url: "https://api.iconify.design/search?query={q}&limit=20"
+    format: json
+    items: icons
+    title: "$"
+    link_template: "https://icon-sets.iconify.design/{$}/"
+
+  # Comic（补齐漫画薄弱垂类）
+  - name: kitsu_manga
+    vertical: comic
+    enabled: true
+    weight: 0.65
+    headers:
+      Accept: "application/vnd.api+json"
+    url: "https://kitsu.io/api/edge/manga?filter[text]={q}&page[limit]=20"
+    format: json
+    items: data
+    title: attributes.canonicalTitle
+    link_template: "https://kitsu.io/manga/{id}"
+
+  - name: mangaupdates
+    vertical: comic
+    enabled: true
+    weight: 0.7
+    method: POST
+    url: "https://api.mangaupdates.com/v1/series/search"
+    body: '{"search": "{q}", "perpage": 20}'
+    format: json
+    items: results
+    title: record.title
+    link: record.url
+
+  - name: dlsite_comic
+    vertical: comic
+    enabled: true
+    weight: 0.7
+    url: "https://www.dlsite.com/books/fsr/=/language/jp/keyword/{q}/"
+    format: html
+    link_re: '<a[^>]+href="(https://www\.dlsite\.com/(?:books|maniax)/work/=/product_id/[A-Z]{2}\d+\.html)"[^>]*title="([^"]+)"'
+
+  # Music / ASMR / Audio-Tool（公版乐谱 / CC 采样 / 独立音频 / 播客）
+  - name: imslp
+    vertical: music
+    enabled: true
+    weight: 0.7
+    url: "https://imslp.org/api.php?action=query&list=search&srsearch={q}&format=json&srlimit=20"
+    format: json
+    items: query.search
+    title: title
+    link_template: "https://imslp.org/wiki/{title}"
+
+  - name: ccmixter
+    vertical: music,audio-tool
+    enabled: true
+    weight: 0.65
+    # ccmixter 服务端响应头体积随 limit 线性膨胀（limit=20 超过 h11 64KB 头缓冲），限 8 条稳定 200
+    url: "https://ccmixter.org/api/query?search={q}&f=json&limit=8"
+    format: json
+    items: "$"
+    title: upload_name
+    link: file_page_url
+
+  - name: audius
+    vertical: music
+    enabled: true
+    weight: 0.6
+    url: "https://discoveryprovider.audius.co/v1/tracks/search?query={q}&app_name=pansearch"
+    format: json
+    items: data
+    title: title
+    link_template: "https://audius.co{permalink}"
+
+  - name: itunes_podcast
+    vertical: asmr,course,music
+    enabled: true
+    weight: 0.6
+    url: "https://itunes.apple.com/search?term={q}&media=podcast&limit=20"
+    format: json
+    items: results
+    title: collectionName
+    title_fallbacks:
+      - trackName
+    link: collectionViewUrl
+
+  # Ebook / Course / Academic（英文公版书 / 中文开放教材 / 教育学术论文库）
+  - name: wikisource_en
+    vertical: ebook
+    enabled: true
+    weight: 0.6
+    headers:
+      User-Agent: "pansearch/1.0 (https://github.com/pansearch; open-source search tool)"
+    url: "https://en.wikisource.org/w/api.php?action=query&list=search&srsearch={q}&format=json&srlimit=20"
+    format: json
+    items: query.search
+    title: title
+    link_template: "https://en.wikisource.org/wiki/{title}"
+
+  - name: wikibooks_zh
+    vertical: course,ebook
+    enabled: true
+    weight: 0.65
+    headers:
+      User-Agent: "pansearch/1.0 (https://github.com/pansearch; open-source search tool)"
+    url: "https://zh.wikibooks.org/w/api.php?action=query&list=search&srsearch={q}&format=json&srlimit=20"
+    format: json
+    items: query.search
+    title: title
+    link_template: "https://zh.wikibooks.org/wiki/{title}"
+
+  - name: eric
+    vertical: academic,course
+    enabled: true
+    weight: 0.65
+    url: "https://api.ies.ed.gov/eric/?search={q}&format=json&rows=20"
+    format: json
+    items: response.docs
+    title: title
+    link_template: "https://eric.ed.gov/?id={id}"
+
+  # Software / Game（GitLab 开源项目 / Modrinth 模组 / VNDB 视觉小说）
+  - name: gitlab
+    vertical: software,course
+    enabled: true
+    weight: 0.65
+    url: "https://gitlab.com/api/v4/projects?search={q}&order_by=star_count&sort=desc&per_page=20"
+    format: json
+    items: "$"
+    title: path_with_namespace
+    link: web_url
+
+  - name: modrinth
+    vertical: game
+    enabled: true
+    weight: 0.7
+    url: "https://api.modrinth.com/v2/search?query={q}&limit=20"
+    format: json
+    items: hits
+    title: title
+    link_template: "https://modrinth.com/{project_type}/{slug}"
+
+  - name: vndb
+    vertical: game,anime
+    enabled: true
+    weight: 0.65
+    method: POST
+    url: "https://api.vndb.org/kana/vn"
+    body: '{"filters": ["search", "=", "{q}"], "fields": "id,title,alttitle", "results": 20}'
+    format: json
+    items: results
+    title: alttitle
+    title_fallbacks:
+      - title
+    link_template: "https://vndb.org/{id}"
+
+  # Movie 字幕补齐（伪射手中文外挂字幕 + OpenSubtitles REST；SubHD 搜索页为侧边栏热榜已剔除）
+  - name: assrt
+    vertical: movie
+    enabled: true
+    weight: 0.7
+    url: "https://assrt.net/sub/?searchword={q}"
+    base: "https://assrt.net"
+    format: html
+    link_re: '<a[^>]+href="(/xml/sub/\d+/\d+\.xml)"[^>]*>(.*?)</a>'
+
+  - name: opensubtitles
+    vertical: movie
+    enabled: true
+    weight: 0.65
+    headers:
+      User-Agent: "TemporaryUserAgent"
+    url: "https://rest.opensubtitles.org/search/query-{q}"
+    format: json
+    items: "$"
+    title: SubFileName
+    title_fallbacks:
+      - MovieReleaseName
+    link: SubtitlesLink
+    max_items: 20

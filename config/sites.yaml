@@ -1,6 +1,14 @@
 # 资源站目录（由 pansearch sites probe 生成/更新）
 # verticals 决定查询时是否命中该站；search 里的 {q} 会被替换成 URL 编码后的关键词。
 sites:
+- name: nature
+  domain: www.nature.com
+  verticals:
+  - academic
+  search: https://www.nature.com/search?q={q}
+  result_re: https://www\.nature\.com/articles/[a-z0-9_-]+
+  verified: true
+  note: probe 2026-12-05 yield=6 (academic, quantum=18 DOI hits live verified)
 - name: mikanani
   domain: mikanani.me
   verticals:
@@ -25,6 +33,15 @@ sites:
   result_re: https://www\.cangshuxiaoxie\.com/[a-z0-9_-]+/\d+/\d+\.html
   verified: true
   note: probe https://www.cangshuxiaoxie.com/?s={q} yield=3
+- name: 4download
+  domain: 4download.net
+  verticals:
+  - audio-tool
+  - music
+  search: https://4download.net/index.php?do=search&subaction=search&story={q}
+  result_re: https://4download\.net/\d+\-[a-z0-9_-]+\.html
+  verified: true
+  note: probe 2026-12-05 yield=4 (audio-tool/music, live SiteSearch verified)
 - name: looptorrent
   domain: looptorrent.net
   verticals:
@@ -115,6 +132,14 @@ sites:
   result_re: https://fitgirl\-repacks\.site/[a-z0-9_-]+/\d+
   verified: true
   note: probe https://fitgirl-repacks.site/?s={q} yield=39
+- name: switch520
+  domain: www.switch520.xyz
+  verticals:
+  - game
+  search: https://switch520.xyz/?s={q}
+  result_re: https://(?:www\.)?switch520\.xyz/[a-z0-9_-]+/\d+\.html
+  verified: true
+  note: probe 2026-12-05 yield=12 (game, 塞尔达=12 hits live verified)
 - name: 699pic
   domain: 699pic.com
   verticals:
@@ -171,14 +196,6 @@ sites:
   result_re: https://news\.readmoo\.com/\d+/\d+/\d+/[a-z0-9_-]+/
   verified: true
   note: probe https://news.readmoo.com/?s={q} yield=5
-- name: salttiger
-  domain: salttiger.com
-  verticals:
-  - general
-  search: https://salttiger.com/?s={q}
-  result_re: https://salttiger\.com/[a-z0-9_-]+/\d+
-  verified: true
-  note: probe https://salttiger.com/?s={q} yield=10
 - name: segmentfault
   domain: segmentfault.com
   verticals:
@@ -187,14 +204,6 @@ sites:
   result_re: https://segmentfault\.com/[a-z0-9_-]+/[a-z0-9_-]+
   verified: true
   note: probe https://segmentfault.com/search?q={q} yield=1
-- name: slsup
-  domain: slsup.com
-  verticals:
-  - general
-  search: https://slsup.com/search.php?q={q}
-  result_re: https://slsup\.com/[a-z0-9_-]+\.html
-  verified: true
-  note: probe https://slsup.com/search.php?q={q} yield=16
 - name: tmioe
   domain: tmioe.com
   verticals:
@@ -219,14 +228,6 @@ sites:
   result_re: https://tslcyh\.cn/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://tslcyh.cn/?s={q} yield=4
-- name: vinmusic
-  domain: vinmusic.com
-  verticals:
-  - general
-  search: https://vinmusic.com/?s={q}
-  result_re: https://vinmusic\.com/[a-z0-9_-]+/[a-z0-9_-]+/[a-z0-9_-]+/[a-z0-9_-]+/
-  verified: true
-  note: probe https://vinmusic.com/?s={q} yield=15
 - name: 520switch
   domain: www.520switch.com
   verticals:
@@ -267,22 +268,6 @@ sites:
   result_re: https://www\.ghxi\.com/[a-z0-9_-]+\.html
   verified: true
   note: probe https://www.ghxi.com/?s={q} yield=8
-- name: gutenberg
-  domain: www.gutenberg.org
-  verticals:
-  - general
-  search: https://www.gutenberg.org/ebooks/search/?query={q}
-  result_re: https://www\.gutenberg\.org/ebooks/\d+
-  verified: true
-  note: probe https://www.gutenberg.org/ebooks/search/?query={q} yield=10
-- name: mairuan
-  domain: www.mairuan.com
-  verticals:
-  - general
-  search: https://www.mairuan.com/?s={q}
-  result_re: https://www\.mairuan\.com/[a-z0-9_-]+/\d+\.html
-  verified: true
-  note: probe https://www.mairuan.com/?s={q} yield=9
 - name: maoken
   domain: www.maoken.com
   verticals:
@@ -291,14 +276,6 @@ sites:
   result_re: https://www\.maoken\.com/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://www.maoken.com/?s={q} yield=4
-- name: meijug
-  domain: www.meijug.com
-  verticals:
-  - general
-  search: https://www.meijug.com/search.php?act=search&q={q}
-  result_re: https://www\.meijug\.com/[a-z0-9_-]+/\d+[a-z0-9_-]+\.html
-  verified: true
-  note: probe https://www.meijug.com/search.php?act=search&q={q} yield=26
 - name: moehui
   domain: www.moehui.com
   verticals:
@@ -323,14 +300,6 @@ sites:
   result_re: https://www\.pdfzj\.com/\d+\.html
   verified: true
   note: probe https://pdfzj.com?s={q} yield=1
-- name: s21
-  domain: www.s21.cn
-  verticals:
-  - general
-  search: https://www.s21.cn/?s={q}
-  result_re: https://www\.s21\.cn/[a-z0-9_-]+/\d+\.html
-  verified: true
-  note: probe https://www.s21.cn/?s={q} yield=12
 - name: sbrdh
   domain: www.sbrdh.com
   verticals:
@@ -371,14 +340,6 @@ sites:
   result_re: https://www\.xzji\.com/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://www.xzji.com/search/?q={q} yield=4
-- name: zjnav-cc
-  domain: www.zjnav.cc
-  verticals:
-  - general
-  search: https://www.zjnav.cc/?s={q}
-  result_re: https://www\.zjnav\.cc/[a-z0-9_-]+/\d+\.html
-  verified: true
-  note: probe https://www.zjnav.cc/?s={q} yield=9
 - name: x1g
   domain: x1g.la
   verticals:
@@ -459,14 +420,6 @@ sites:
   result_re: https://www\.dayanzai\.me/[a-z0-9_-]+\.html
   verified: true
   note: probe https://www.dayanzai.me?s={q} yield=4
-- name: iplaysoft
-  domain: www.iplaysoft.com
-  verticals:
-  - software
-  search: https://www.iplaysoft.com/?s={q}
-  result_re: https://www\.iplaysoft\.com/[a-z0-9_-]+/\d+
-  verified: true
-  note: probe https://www.iplaysoft.com/?s={q} yield=1
 - name: ittel
   domain: www.ittel.cn
   verticals:
@@ -475,6 +428,14 @@ sites:
   result_re: https://www\.ittel\.cn/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://www.ittel.cn/?s={q} yield=8
+- name: mpyit
+  domain: www.mpyit.com
+  verticals:
+  - software
+  search: https://www.mpyit.com/?s={q}
+  result_re: https://www\.mpyit\.com/[a-z0-9_-]+\.html
+  verified: true
+  note: probe 2026-12-05 yield=18 (software, Photoshop=44 hits live verified)
 - name: puresys
   domain: www.puresys.net
   verticals:
@@ -483,11 +444,3 @@ sites:
   result_re: https://www\.puresys\.net/\d+\.html
   verified: true
   note: probe https://www.puresys.net/?s={q} yield=4
-- name: ypojie
-  domain: www.ypojie.com
-  verticals:
-  - software
-  search: https://www.ypojie.com/so/{q}
-  result_re: https://www\.ypojie\.com/\d+\.html
-  verified: true
-  note: probe https://www.ypojie.com/so/{q} yield=6

@@ -61,6 +61,9 @@ def route(request: httpx.Request) -> httpx.Response:
             return httpx.Response(500, text="oops")
         status, body = QUARK.get(pwd_id, (404, {"code": 41006}))
         return httpx.Response(status, json=body)
+    if "/scrape" in url:
+        # 磁力 scrape 返回 500 模拟不可达或用自定义开关控制
+        return httpx.Response(500, text="tracker down")
     raise AssertionError(f"不该请求：{url}")
 
 
@@ -70,7 +73,11 @@ TEST_CFG = {
     "concurrency": 4,
     "timeout": 5,
     "rate_limit_qps": 0,
-    "services": {name: {"qps": 0} for name in ("quark", "aliyun", "115", "tianyi")},
+    "services": {
+        **{name: {"qps": 0} for name in ("quark", "aliyun", "115", "tianyi")},
+        # 批量验活历史回归用 MIXED 含 magnet；这里保持 magnet 关闭以隔离旧夹具，magnet 验活在 test_verifiers 专项测试
+        "magnet": {"enabled": False},
+    },
 }
 
 

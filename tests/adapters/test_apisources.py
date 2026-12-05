@@ -338,3 +338,33 @@ def test_parse_items_html_two_group_href_title():
     }
     items = _html_items(html, cfg)
     assert items == [("https://www.dlsite.com/home/work/=/product_id/RJ254160.html", "癒しの耳かき")]
+
+
+def test_scalar_json_items_and_multiline_html_anchors():
+    from pansearch.adapters.apisources import _html_items
+
+    # Iconify 风格：items 是字符串数组，{$} 拼链接、title: "$" 取原字符串
+    cfg = {
+        "format": "json",
+        "items": "icons",
+        "title": "$",
+        "link_template": "https://icon-sets.iconify.design/{$}/",
+    }
+    items = parse_items('{"icons": ["mdi:arrow", "lucide:home"]}', cfg)
+    assert items == ["mdi:arrow", "lucide:home"]
+    assert build_title(items[0], cfg) == "mdi:arrow"
+    assert build_link(items[0], cfg) == "https://icon-sets.iconify.design/mdi%3Aarrow/"
+
+    # 伪射手风格：跨行锚点 + 跳过空锚文本（#disqus_thread）
+    html = (
+        '<a href="/xml/sub/669/669818.xml">\n\t3 body problem / <span>三体</span>\t</a>'
+        '<a href="/xml/sub/669/669818.xml#disqus_thread"></a>'
+    )
+    hcfg = {
+        "format": "html",
+        "base": "https://assrt.net",
+        "link_re": r'<a[^>]+href="(/xml/sub/\d+/\d+\.xml)"[^>]*>(.*?)</a>',
+    }
+    assert _html_items(html, hcfg) == [
+        ("https://assrt.net/xml/sub/669/669818.xml", "3 body problem / 三体"),
+    ]

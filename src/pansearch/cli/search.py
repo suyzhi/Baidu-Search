@@ -97,7 +97,7 @@ def _wait_and_open_browser(
 def _looks_like_url_arg(token: str) -> bool:
     """判断命令行参数是不是 URL（用于区分 `--json <文件路径>` 与 `--json <网盘链接>`）。"""
     low = token.lower()
-    if low.startswith(("http://", "https://", "magnet:")):
+    if low.startswith(("http://", "https://", "magnet:", "ed2k://")):
         return True
     if "/" not in token:
         return False
@@ -301,7 +301,7 @@ def _verify_batch_cli(
         else:
             out.print(
                 "[red]没有识别到可校验的网盘链接[/red]"
-                "（支持百度网盘 / 夸克 / 阿里云盘 / 115 / 天翼189；其余网盘会标为不支持）"
+                "（支持百度网盘 / 夸克 / 阿里云盘 / 115 / 天翼189 / 蓝奏云 / 金山文档 / Google Drive / Mega / 磁力；其余类型会标为不支持）"
             )
             if unrecognised:
                 out.print(
@@ -390,7 +390,7 @@ def _verify_batch_cli(
     )
     if counts["unsupported"]:
         out.print(
-            f"[dim]不支持验活的 {counts['unsupported']} 条（迅雷/UC/123/PikPak/磁力等）"
+            f"[dim]不支持验活的 {counts['unsupported']} 条（迅雷/UC/123/PikPak/电驴等）"
             f"未经验证，不代表有效[/dim]"
         )
     if unrecognised:
@@ -576,7 +576,7 @@ def register(app: typer.Typer) -> None:
         """校验单条或批量网盘链接是否有效（支持百度/夸克/阿里/115/天翼）。
 
         只给一条链接、且不带 -f / --alive-only / --json / --csv 时为单条校验；
-        其余情况按批量处理：按分享指纹去重、表格 + 汇总，迅雷/UC/123/PikPak/磁力/直链标"不支持"且不算存活。
+        其余情况按批量处理：按分享指纹去重、表格 + 汇总，迅雷/UC/123/PikPak/电驴/直链标"不支持"且不算存活。
         退出码：0=全活 / 3=含失效 / 1=无法识别或空输入 / 2=不支持或未知或非法参数。
         """
         url_list = list(urls or [])

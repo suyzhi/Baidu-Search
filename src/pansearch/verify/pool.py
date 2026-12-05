@@ -177,10 +177,15 @@ class VerifierPool:
         return bool(result.method and result.method.startswith("cache"))
 
     def _mark_dead(self, res: Resource, result: VerifyResult) -> None:
-        """联网确认失效的分享进永久死链表，之后检索直接跳过（见 cache.dead_links）。"""
+        """联网确认失效的分享进永久死链表，之后检索直接跳过（见 cache.dead_links）。
+
+        注意：磁力链接 0 做种属于临时无人做种（做种者随时可能恢复上线），仅写入 TTL 缓存，
+        不进入永久 dead_links，避免把偶发断种的资源永久拉黑。
+        """
         mark = getattr(self.cache, "mark_dead", None)
         if mark is not None and result.status in (Status.DEAD, Status.NOT_FOUND):
-            mark(res.key, result)
+            if res.pan_type is not PanType.MAGNET:
+                mark(res.key, result)
         elif result.status.alive:
             is_dead = getattr(self.cache, "is_dead", None)
             clear_dead = getattr(self.cache, "clear_dead", None)

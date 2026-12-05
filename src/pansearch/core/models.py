@@ -28,6 +28,11 @@ class PanType(str, Enum):
     GUANGYA = "guangya"
     LANZOU = "lanzou"
     CTFILE = "ctfile"
+    DOC = "doc"
+    GDRIVE = "gdrive"
+    ONEDRIVE = "onedrive"
+    MEGA = "mega"
+    ED2K = "ed2k"
     MAGNET = "magnet"
     # 直链资源：文献（arXiv/Crossref/OpenAlex）、漫画（MangaDex）、ASMR（asmr.one/DLsite）、公版书等。
     # 学术/漫画/ASMR 这些领域用 HTTP 爬页面基本爬不到（JS 渲染 / 反爬），
@@ -54,6 +59,11 @@ _PAN_LABELS = {
     PanType.GUANGYA: "光鸭云盘",
     PanType.LANZOU: "蓝奏云",
     PanType.CTFILE: "城通网盘",
+    PanType.DOC: "在线文档",
+    PanType.GDRIVE: "Google Drive",
+    PanType.ONEDRIVE: "OneDrive",
+    PanType.MEGA: "Mega",
+    PanType.ED2K: "电驴",
     PanType.MAGNET: "磁力链接",
     PanType.DIRECT: "直链资源",
     PanType.OTHER: "其他",

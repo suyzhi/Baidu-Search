@@ -44,7 +44,10 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _CSV_LINK_COL = "链接"
 _CSV_PWD_COL = "提取码"
 _CSV_TITLE_COL = "标题"
-_NO_PWD_TYPES = frozenset({PanType.MAGNET, PanType.DIRECT})
+_NO_PWD_TYPES = frozenset({
+    PanType.MAGNET, PanType.ED2K, PanType.DIRECT,
+    PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA,
+})
 
 # "看起来像链接"的片段，用来统计无法识别的输入。与 normalize.URL_RE 的区别是保留 ? 与 :
 # 之后的部分：抽取器在 ? 处截断 URL（提取码另行配对），于是 share/init?surl= 这类
@@ -55,6 +58,7 @@ _LINKISH_RE = re.compile(
     re.I,
 )
 _MAGNETISH_RE = re.compile(r"magnet:\?[^\s\"'<>()（）【】「」『』《》，,、。；;]+", re.I)
+_ED2KISH_RE = re.compile(r"ed2k://\|file\|[^\s\"'<>]+", re.I)
 _TRAILING_PUNCT = "。，、；;!！?？'\""
 # 兼容纯清单文件的 `URL 4位提取码` 简化行格式（无「提取码:」前缀与括号）
 _INLINE_PWD_LINE_RE = re.compile(r"^\s*(\S+)\s+([A-Za-z0-9]{4})\s*$")
@@ -239,6 +243,7 @@ def _parse_text(text: str, source: str) -> Collected:
         if not any(g.start() <= m.start() < g.end() for g in magnets)
     ]
     tokens += [m.group(0) for m in magnets]
+    tokens += [m.group(0) for m in _ED2KISH_RE.finditer(text)]
     for token in tokens:
         token = token.rstrip(_TRAILING_PUNCT)
         if token in out.unrecognised or extract_from_text(token, source=source, kind=KIND):

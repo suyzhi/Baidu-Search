@@ -11,6 +11,7 @@ from .query import normalize_text, query_terms, subject_terms
 from .normalize import (
     BARE_PAN_RE,
     BARE_PWD_RE,
+    ED2K_RE,
     MAGNET_RE,
     PWD_RE,
     URL_RE,
@@ -25,8 +26,11 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t\u00a0]+")
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _TERM_SPLIT = re.compile(r"[\s,，、/|·]+")
-# 磁力与直链不存在网盘提取码，不得参与提取码配对（防止抢走相邻网盘链接的提取码或误挂年份）
-_NO_PWD_TYPES = frozenset({PanType.MAGNET, PanType.DIRECT})
+# 磁力/电驴/直链/海外云盘不存在 4 位网盘提取码，不得参与提取码配对
+_NO_PWD_TYPES = frozenset({
+    PanType.MAGNET, PanType.ED2K, PanType.DIRECT,
+    PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA,
+})
 # 裸括号候选只允许紧贴链接右侧出现，绝不往前去吃电影年份 / 格式标签
 _BARE_PWD_MAX_DIST = 25
 
@@ -176,6 +180,11 @@ def extract_from_text(
     # 磁力链接（VST 音源 / 软件 / 影视大量走磁力，且它没有 http:// 前缀）
     for m in MAGNET_RE.finditer(text):
         add_link(m.start(), m.end(), html_mod.unescape(m.group(0)))
+
+    # 电驴链接（ed2k://|file|...|size|hash|/）
+    if "ed2k://" in text.lower():
+        for m in ED2K_RE.finditer(text):
+            add_link(m.start(), m.end(), html_mod.unescape(m.group(0)))
 
     # 裸域名形态的网盘链接（"pan.baidu.com/s/xxx"）—— 补上 http:// 再走同一条路。
     # 跳过已被上面 http 链接覆盖的区间，避免同一条链接被抽两次。

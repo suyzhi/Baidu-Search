@@ -2,7 +2,22 @@
 
 输入一个关键词，**并发打穿多个数据源**，把散落全网的网盘分享链接捞回来，**去重、验活、排序**，用一份干净的结果呈现。
 
-**百度网盘优先 + 全类型兜底**（夸克 / 阿里云盘 / 115 / 迅雷 / 天翼 / 123 / UC / PikPak / 移动 / 光鸭 / 蓝奏 / 城通 / 磁力 / 直链）。
+**百度网盘优先 + 全类型兜底**（夸克 / 阿里云盘 / 115 / 迅雷 / 天翼 / 123 / UC / PikPak / 移动 / 光鸭 / 蓝奏 / 城通 / 金山文档 / 腾讯文档 / Google Drive / OneDrive / Mega / 磁力 / 电驴 / 直链）。
+
+### 2026-12-05：全源深度扩容 + 严格质量过滤 + 5 路新验活器（含磁力做种验活）
+
+- **全链路新增 5 类分享资源（15 → 20 个活跃类型）+ 既有 587 万库回填激活**：
+  - 新增 `doc`（金山文档 `kdocs.cn` / 腾讯文档 `docs.qq.com`）、`gdrive`（Google Drive）、`onedrive`（`1drv.ms` / `onedrive.live.com`）、`mega`（`mega.nz`，保留 `#key` 解密片段）、`ed2k`（电驴 MD4 去重），同时修复裸域名 `pan.lanzou.com` 与 123 云盘自定义子域名分享链（`*.share.123pan.cn/123pan/*`）识别盲区。
+  - 新增 `pansearch index backfill-links` 命令，对已有 587 万条 TG 索引重扫补抽新类型链接：更新 **132,811** 条消息、新激活 **33,764** 条原先无链消息（+135,382 条链接）并同步补齐 FTS5 倒排索引。
+- **验活器倍增（5 → 10 路）+ 严格 BT/磁力扩容**：
+  - 新增 5 路验活器：`MagnetVerifier`（BEP-48 HTTP Tracker Scrape 实时检查内嵌与公共 tracker 做种数，`seeders > 0` 标存活、全 0 标失效但不写入永久死链表）、`LanzouVerifier`、`DocVerifier`（金山文档官方 v5 接口）、`MegaVerifier`（官方匿名接口）与 `GDriveVerifier`。
+  - 新增 3 个高质 BT/磁力源（7 → **10** 个）：`torrents_csv`、`acgnx`（动漫花园/ACG RSS）、`btdig`，叠加 `min_seeders >= 1` 门槛、强相关性过滤与 `_is_junk_bt_title()` 垃圾/假包拦截（屏蔽 0 字节、赌博/外挂/钓鱼 `.exe` 假包与无关 KMS 激活器），并与 `MagnetVerifier` 联动验活。
+- **弱势垂类公开 API 扩容（34 → 54 个 API，垂类槽位 53 → 80）+ `wikisource_zh` 429 修复**：
+  - 逐一实测通过并接入 20 个公开 API，补强设计/3D（`ambientcg`、`sketchfab`、`openverse_img`、`wikimedia_commons`、`iconify`）、漫画（`kitsu_manga`、`mangaupdates`、`dlsite_comic`）、音乐/播客（`imslp`、`ccmixter`、`audius`、`itunes_podcast`）、电子书/课程/学术（`wikisource_en`、`wikibooks_zh`、`eric`）、开源/模组/游戏（`gitlab`、`modrinth`、`vndb`）及影视字幕（`assrt`、`opensubtitles`），同步为 `wikisource_zh` 补齐 Wikimedia User-Agent 恢复 200 返回。
+- **垂直资源站优胜劣汰 + 严格 TG 频道审查 + SearXNG / PanSou 升级**：
+  - 对 204 个候选资源站按新规则复探并端到端验活，新增 4 个高产站（`4download.net`、`www.mpyit.com`、`www.switch520.xyz`、`www.nature.com`），剔除 10 个长期 0 产出/死站（`config/sites.yaml` 精简至 55 个有效站），并清理 `.cache/site_health.sqlite3` 脏记录。
+  - 从 PanSeek/PanHub 差集与 587 万库 `t.me/` 提及中严格审查 1,200+ 个候选频道并做样链实测验活，剔除广告位/钓鱼工具箱/外挂黑产/停更失效频道，净增 2 个 2026 活跃高质频道（`remenyingshi365`、`yun123pan`，清单 507 → **509** 个）。
+  - 调优自建 SearXNG（`config/searxng/settings.yml` 开启 `files`/`science`/`music`/`it` 垂类引擎）与 `websearch.py`（纯英文查询模板 + 动态 `&categories=` 垂类路由）；修复 `scripts/docker/build-pansou.sh` 因 `main.go` 本地补丁跳过上游更新的 bug，重建 `pansou:local` 接入 `488run` / `woniu` / `erxiaopan`（在线 105 插件 / 260 频道）。
 
 ### 2026-12-04：资源版图扩容（含 ASMR）+ 10 倍级端到端提速 + 准确度跃升
 

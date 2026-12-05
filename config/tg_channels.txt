@@ -581,3 +581,8 @@ technical_with_love
 ys_tvb
 yuteaching
 yxzbp
+
+# ---- 2026-12-05 严格质量审查 + 样链验活新增 ----
+# 垂直领域: movie（2 个）
+remenyingshi365
+yun123pan
