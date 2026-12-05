@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+set -u
+
+# 1. 自动定位项目目录：默认取 PanSearch.app 所在目录（拖到程序坞 Dock 也指向原目录）；
+#    首次在项目内运行会记录路径到 ~/.config/pansearch/repo_dir，后续即使把 App 复制到桌面/应用程序也能找到。
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+REPO_HINT_FILE="${HOME}/.config/pansearch/repo_dir"
+if [ -f "${APP_DIR}/pyproject.toml" ]; then
+  mkdir -p "$(dirname "$REPO_HINT_FILE")"
+  printf '%s\n' "$APP_DIR" > "$REPO_HINT_FILE"
+elif [ -f "$REPO_HINT_FILE" ]; then
+  SAVED_DIR="$(cat "$REPO_HINT_FILE" 2>/dev/null || true)"
+  if [ -n "$SAVED_DIR" ] && [ -f "${SAVED_DIR}/pyproject.toml" ]; then
+    APP_DIR="$SAVED_DIR"
+  fi
+fi
+if [ ! -f "${APP_DIR}/pyproject.toml" ]; then
+  PICKED="$(osascript -e 'activate' -e 'POSIX path of (choose folder with prompt "请选择 pan-sousuo 项目文件夹：")' 2>/dev/null || true)"
+  PICKED="${PICKED%/}"
+  if [ -n "$PICKED" ] && [ -f "${PICKED}/pyproject.toml" ]; then
+    APP_DIR="$PICKED"
+    mkdir -p "$(dirname "$REPO_HINT_FILE")"
+    printf '%s\n' "$APP_DIR" > "$REPO_HINT_FILE"
+  else
+    osascript -e 'activate' -e 'display alert "PanSearch 未找到项目目录" message "请将 PanSearch.app 放在 pan-sousuo 文件夹内，或重新运行选择项目目录。" as critical' >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+cd "$APP_DIR" || exit 1
+
+# Finder / Dock 启动不会加载 ~/.zshrc，显式补齐 Homebrew / uv 路径
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH}"
+
+PORT="${PANSEARCH_PORT:-8765}"
+URL="http://127.0.0.1:${PORT}"
+LOG_DIR="${APP_DIR}/.cache"
+LAUNCHER_LOG="${LOG_DIR}/launcher.log"
+WEB_LOG="${LOG_DIR}/web.log"
+PID_FILE="${LOG_DIR}/web.pid"
+mkdir -p "$LOG_DIR"
+
+trim_log() {
+  local f="$1"
+  if [ -f "$f" ]; then
+    local sz
+    sz="$(wc -c < "$f" | tr -d '[:space:]')"
+    if [ "${sz:-0}" -gt 524288 ]; then
+      tail -n 1000 "$f" > "${f}.tmp" && mv "${f}.tmp" "$f"
+    fi
+  fi
+}
+trim_log "$LAUNCHER_LOG"
+trim_log "$WEB_LOG"
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LAUNCHER_LOG"
+}
+
+notify() {
+  local msg="$1"
+  osascript -e "display notification \"${msg}\" with title \"PanSearch\"" >/dev/null 2>&1 || true
+}
+
+alert_err() {
+  local msg="$1"
+  log "ERROR: ${msg}"
+  osascript -e "display alert \"PanSearch 启动失败\" message \"${msg}\" as critical" >/dev/null 2>&1 || true
+}
+
+is_healthy() {
+  curl --noproxy '*' -sfm 1 "${URL}/api/health" 2>/dev/null | grep -q '"pansearch"'
+}
+
+stop_server() {
+  local stopped=0
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+      stopped=1
+    fi
+    rm -f "$PID_FILE"
+  fi
+  if is_healthy; then
+    local pids
+    pids="$(lsof -tiTCP:${PORT} -sTCP:LISTEN 2>/dev/null || true)"
+    for p in $pids; do
+      if ps -p "$p" -o command= 2>/dev/null | grep -q "pansearch"; then
+        kill "$p" 2>/dev/null || true
+        stopped=1
+      fi
+    done
+    sleep 0.3
+  fi
+  log "stop_server done (stopped=${stopped})"
+}
+
+start_containers_async() {
+  (
+    if ! command -v docker >/dev/null 2>&1; then
+      log "docker 未安装，跳过本地容器"
+      exit 0
+    fi
+    if ! docker info >/dev/null 2>&1 && command -v colima >/dev/null 2>&1; then
+      log "后台启动 colima..."
+      colima start >> "$LAUNCHER_LOG" 2>&1 || true
+    fi
+    if ! docker info >/dev/null 2>&1; then
+      log "docker 不可用，PanSou 将自动降级至公共实例"
+      exit 0
+    fi
+    for pair in "pansou:scripts/docker/start-pansou.sh" "searxng:scripts/docker/start-searxng.sh"; do
+      name="${pair%%:*}"
+      script="${pair#*:}"
+      if docker ps --format '{{.Names}}' | grep -qx "$name"; then
+        continue
+      elif docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
+        docker start "$name" >> "$LAUNCHER_LOG" 2>&1 && log "已启动容器 ${name}" || log "启动容器 ${name} 失败"
+      elif [ -x "${APP_DIR}/${script}" ]; then
+        "${APP_DIR}/${script}" >> "$LAUNCHER_LOG" 2>&1 && log "已创建容器 ${name}" || log "创建容器 ${name} 失败"
+      fi
+    done
+  ) </dev/null >> "$LAUNCHER_LOG" 2>&1 &
+}
+
+start_server_and_open() {
+  if [ ! -x "${APP_DIR}/.venv/bin/pansearch" ]; then
+    if ! command -v uv >/dev/null 2>&1; then
+      alert_err "未找到 .venv 环境与 uv，请先执行 brew install uv。"
+      exit 1
+    fi
+    notify "首次运行，正在安装依赖…"
+    log "创建 .venv 并安装依赖"
+    if ! (uv venv >> "$LAUNCHER_LOG" 2>&1 && uv pip install -e ".[web]" >> "$LAUNCHER_LOG" 2>&1); then
+      alert_err "依赖安装失败，请查看 .cache/launcher.log"
+      exit 1
+    fi
+    uv pip install -e ".[quality]" >> "$LAUNCHER_LOG" 2>&1 || true
+  fi
+
+  if lsof -tiTCP:${PORT} -sTCP:LISTEN >/dev/null 2>&1 && ! is_healthy; then
+    alert_err "端口 ${PORT} 已被其他程序占用，请释放端口或设置 PANSEARCH_PORT。"
+    exit 1
+  fi
+
+  start_containers_async
+
+  log "启动 pansearch web (${URL})"
+  nohup "${APP_DIR}/.venv/bin/pansearch" web --host 127.0.0.1 --port "${PORT}" --no-browser \
+    </dev/null >> "$WEB_LOG" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PID_FILE"
+
+  for _ in $(seq 1 60); do
+    if is_healthy; then
+      log "服务就绪 (pid=${pid})，打开浏览器 ${URL}"
+      open "$URL"
+      notify "已启动：${URL}"
+      exit 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$PID_FILE"
+      alert_err "网页服务异常退出，请查看 .cache/web.log"
+      exit 1
+    fi
+    sleep 0.25
+  done
+
+  alert_err "等待服务启动超时（15 秒），请查看 .cache/web.log"
+  exit 1
+}
+
+log "===== PanSearch.app 触发 (port=${PORT}) ====="
+
+if is_healthy; then
+  CHOICE="$(osascript <<EOF 2>/dev/null || true
+activate
+set btn to button returned of (display dialog "PanSearch 正在后台运行（${URL}）。" with title "PanSearch" buttons {"停止服务", "重启服务", "打开网页"} default button "打开网页")
+return btn
+EOF
+)"
+  case "$CHOICE" in
+    "打开网页")
+      open "$URL"
+      ;;
+    "重启服务")
+      stop_server
+      start_server_and_open
+      ;;
+    "停止服务")
+      stop_server
+      notify "后台服务已停止"
+      ;;
+    *)
+      ;;
+  esac
+  exit 0
+fi
+
+start_server_and_open

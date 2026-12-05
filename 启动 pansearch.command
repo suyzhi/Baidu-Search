@@ -31,7 +31,7 @@ pause_exit() {
 echo "== pansearch =="
 
 # 1. 已经在跑：确认是 pansearch 本身后再打开浏览器
-if curl -sfm 1 "${URL}/api/health" 2>/dev/null | grep -q '"pansearch"'; then
+if curl --noproxy '*' -sfm 1 "${URL}/api/health" 2>/dev/null | grep -q '"pansearch"'; then
   echo "网页服务已在运行，打开 ${URL}"
   open "$URL"
   sleep 1
