@@ -380,6 +380,16 @@ sites:
   result_re: https://www\.light4k\.top/[a-z0-9_-]+/\d+\.html
   verified: true
   note: probe https://www.light4k.top/search.html?keyword={q} yield=4
+- name: rrdynb
+  domain: www.rrdynb.com
+  verticals:
+  - movie
+  - anime
+  - general
+  search: https://www.rrdynb.com/plus/search.php?q={q}&pagesize=10&submit=
+  result_re: https://www\.rrdynb\.com/(?:movie|dianshiju|dongman|zongyi)/\d{4}/\d{4}/\d+\.html
+  verified: true
+  note: probe 2026-12-06 yield=17 (movie/anime/general, Baidu+Quark+Xunlei live verified)
 - name: xiaozhongjishu
   domain: www.xiaozhongjishu.com
   verticals:

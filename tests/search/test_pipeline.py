@@ -21,6 +21,7 @@ from pansearch.search.pipeline import _fetch_hits, relaxed_queries, search
         ("三体 全集", ["三体"]),
         ("Dune 4K", ["Dune"]),
         ("沙丘、4K、HDR", ["沙丘"]),
+        ("蜡笔小新：奇奇怪怪！ 我的妖怪假期", ["蜡笔小新", "奇奇怪怪 我的妖怪假期", "我的妖怪假期"]),
     ],
 )
 def test_relaxed_queries_multiword(kw, expected):

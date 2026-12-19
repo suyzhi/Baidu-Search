@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import datetime, timezone
 
 from ..core.models import PanType, RawHit, Resource
 from .normalize import (
@@ -28,6 +29,12 @@ def _pick_longer(a: str | None, b: str | None) -> str | None:
     if not b:
         return a
     return a if len(a) >= len(b) else b
+
+
+def _norm_dt(dt: datetime | None) -> datetime | None:
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _rrf(rank: int | None) -> float:
@@ -87,7 +94,7 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
                 title=title,
                 titles=[title] if title else [],
                 size=hit.size,
-                shared_at=hit.shared_at,
+                shared_at=_norm_dt(hit.shared_at),
                 sources=[source],
                 kinds=[hit.kind],
                 origins=[origin] if origin else [],
@@ -124,9 +131,9 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
                 d["title"] = title
         if hit.size and not d["size"]:
             d["size"] = hit.size
-        shared_at = hit.shared_at
+        shared_at = _norm_dt(hit.shared_at)
         if shared_at is not None:
-            cur_at = d["shared_at"]
+            cur_at = _norm_dt(d["shared_at"])
             if cur_at is None or shared_at < cur_at:
                 d["shared_at"] = shared_at
         sources = d["sources"]

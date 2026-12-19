@@ -123,6 +123,8 @@ apis:
     enabled: true
     weight: 0.6
     url: "https://yts.lt/api/v2/list_movies.json?query_term={q}&limit=20"
+    fallback_urls:
+      - "https://movies-api.accel.li/api/v2/list_movies.json?query_term={q}&limit=20"
     format: json
     items: data.movies
     title: title

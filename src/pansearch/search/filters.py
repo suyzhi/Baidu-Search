@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
+
 from ..core.config import alias_config, sources_config
 from ..core.models import RawHit, Resource
 from ..parsing.query import MODIFIERS, normalize_text, split_query, term_present
 
 # 补搜词的最小长度：单字符没有区分度
 MIN_RELAX_TERM_LEN = 2
+_DISTINCTIVE_CJK_CLAUSE_RE = re.compile(r"[\u3400-\u9fff]{4,}")
 
 
 def _usable_relaxed_term(term: str) -> bool:
@@ -40,9 +43,16 @@ def relaxed_queries(kw: str) -> list[str]:
     candidates: list[str] = []
     if _usable_relaxed_term(parts[0]):
         candidates.append(parts[0])
-    tail = " ".join(p for p in parts[1:] if _usable_relaxed_term(p)).strip()
+    usable_tail = [p for p in parts[1:] if _usable_relaxed_term(p)]
+    tail = " ".join(usable_tail).strip()
     if tail:
         candidates.append(tail)
+    if len(usable_tail) >= 2:
+        cjk_clauses = [p for p in usable_tail if _DISTINCTIVE_CJK_CLAUSE_RE.fullmatch(p)]
+        if cjk_clauses:
+            best_clause = max(enumerate(cjk_clauses), key=lambda ix: (len(ix[1]), ix[0]))[1]
+            if best_clause != tail:
+                candidates.append(best_clause)
 
     return [q for q in dict.fromkeys(candidates) if q and q != kw.strip()]
 

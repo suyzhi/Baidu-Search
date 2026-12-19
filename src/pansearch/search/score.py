@@ -192,6 +192,34 @@ _HEAD_EXTRA_STRIP_RE = re.compile(
 )
 _ASCII_PHRASE_MAX_GAP = 32
 _SEASON_MAX_GAP = 65
+_ORDINAL_CLAUSE_RE = re.compile(r"^第?[一二两三四五六七八九十百零〇\d]+[部季集章卷篇话回]$")
+
+
+def _strong_subtitle_match(
+    text: str,
+    required: tuple[str, ...],
+    terms: tuple[str, ...],
+    *,
+    allow_map: dict[str, frozenset[str]] | None = None,
+) -> bool:
+    """多子句中文标题中仅缺失一个非序数纯中文子句且命中主片名+4字以上副标题时放行（兼容两岸/港台译名差异）。"""
+    if len(required) < 3:
+        return False
+    if allow_map is None:
+        allow_map = {t: _allow_follow_for(t, terms) for t in required}
+    present: list[str] = []
+    missing: list[str] = []
+    for t in required:
+        if _subject_present_norm(text, t, allow_follow=allow_map[t]):
+            present.append(t)
+        else:
+            missing.append(t)
+    if len(missing) != 1 or required[0] not in present:
+        return False
+    if not any(_PURE_CJK_TERM_RE.fullmatch(t) and len(t) >= 4 for t in present if t != required[0]):
+        return False
+    m = missing[0]
+    return bool(_PURE_CJK_TERM_RE.fullmatch(m)) and not _ORDINAL_CLAUSE_RE.fullmatch(m)
 
 
 def _term_spans(text: str, term: str) -> list[tuple[int, int]]:
@@ -262,6 +290,8 @@ def _headline_hijack_state(norm_title: str, required: tuple[str, ...], terms: tu
         return "none"
     allow_map = {t: _allow_follow_for(t, terms) for t in required}
     if all(_subject_present_norm(headline, t, allow_follow=allow_map[t]) for t in required):
+        return "none"
+    if _strong_subtitle_match(headline, required, terms, allow_map=allow_map):
         return "none"
     # 系列大合集例外：主标题命中首主题词且带系列/合集标识，同时全文确实包含全部必需主题词
     if (
@@ -367,7 +397,10 @@ def _title_relevance(title: str, kw: str) -> float:
         matched_items = [
             it for it in items
             if (
-                all(_subject_present_norm(it, t, allow_follow=_allow_follow_for(t, terms)) for t in info.required)
+                (
+                    all(_subject_present_norm(it, t, allow_follow=_allow_follow_for(t, terms)) for t in info.required)
+                    or _strong_subtitle_match(it, info.required, terms)
+                )
                 if info.required
                 else any(term_present_norm(it, t) for t in terms)
             )
@@ -398,6 +431,8 @@ def _title_relevance(title: str, kw: str) -> float:
         else bool(matched)
     )
     if not subject_present:
+        if info.required and _strong_subtitle_match(eval_text, info.required, terms):
+            return min(0.84, round(0.45 + 0.35 * matched / len(terms), 4))
         return round(0.15 + 0.25 * matched / len(terms), 4) if matched else 0.1
 
     if hijack == "collection":

@@ -586,3 +586,13 @@ yxzbp
 # 垂直领域: movie（2 个）
 remenyingshi365
 yun123pan
+
+# ---- 2026-12-06 严格质量审查 + 样链验活新增 ----
+# 垂直领域: movie（1 个）
+chxyy2019
+# 垂直领域: game（1 个）
+aipojujlb
+# 垂直领域: general（1 个）
+quanwangzy
+# 垂直领域: academic（1 个）
+yanbao139

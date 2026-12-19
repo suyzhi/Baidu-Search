@@ -502,3 +502,51 @@ def test_headline_hijack_catalog_dump_and_ascii_proximity():
     # 5. fast_construct 产出合法 Pydantic 对象（可正常序列化）
     dumped = novel.model_dump()
     assert dumped["pan_type"] is PanType.BAIDU and dumped["key"] == novel.key
+
+
+def test_regional_translation_partial_subtitle_match_and_ordinal_guard():
+    """多子句中文标题缺失单一地区译名差异子句时放行；序数分部词（第一章/第二章）绝不放行。"""
+    from pansearch.search.score import _relevance, confidently_irrelevant
+
+    kw = "蜡笔小新：奇奇怪怪！ 我的妖怪假期"
+    exact = _make("1EX1", Status.ALIVE, title="蜡笔小新：奇奇怪怪！我的妖怪假期 (2026) 1080P")
+    mainland = _make("1ML1", Status.ALIVE, title="电影蜡笔小新 离奇古怪！我的妖怪假期")
+    mainland_desc = _make(
+        "1ML2",
+        Status.ALIVE,
+        title="电影蜡笔小新 离奇古怪！我的妖怪假期 描述：2026剧场版",
+    )
+    tv_2026 = _make("1TV1", Status.ALIVE, title="蜡笔小新 (2026) 1080P 台配国语版")
+    other_movie = _make("1OT1", Status.ALIVE, title="蜡笔小新：超华丽！灼热的春日部舞者们 (2025)")
+
+    assert _relevance(exact, kw) >= 0.95
+    assert 0.45 <= _relevance(mainland, kw) < 0.85
+    assert 0.45 <= _relevance(mainland_desc, kw) < 0.85
+    assert confidently_irrelevant(mainland, kw) is False
+    assert confidently_irrelevant(mainland_desc, kw) is False
+    assert confidently_irrelevant(tv_2026, kw) is True
+    assert confidently_irrelevant(other_movie, kw) is True
+
+    # 序数分部防线：第一章 vs 第二章 绝不能互相放行
+    ch_kw = "鬼灭之刃 无限城篇 第一章 猗窝座再袭"
+    ch2 = _make("1CH2", Status.ALIVE, title="鬼灭之刃 无限城篇 第二章 猗窝座再袭")
+    assert _relevance(ch2, ch_kw) < 0.45
+    assert confidently_irrelevant(ch2, ch_kw) is True
+
+
+def test_build_resources_normalizes_naive_and_aware_shared_at():
+    """跨源合并 naive 与 aware shared_at 不得抛出 TypeError，且保留更早的 UTC 时间。"""
+    from datetime import datetime, timezone
+
+    naive_dt = datetime(2026, 8, 1, 12, 0, 0)
+    aware_earlier = datetime(2026, 7, 31, 8, 0, 0, tzinfo=timezone.utc)
+    url = "https://pan.quark.cn/s/abc123456789"
+
+    h_naive = hit(url, title="测试资源", source="bt:bt4g", shared_at=naive_dt)
+    h_aware = hit(url, title="测试资源", source="bt:dmhy", shared_at=aware_earlier)
+
+    merged_a = build_resources([h_naive, h_aware])
+    merged_b = build_resources([h_aware, h_naive])
+    assert len(merged_a) == 1 and len(merged_b) == 1
+    assert merged_a[0].shared_at == aware_earlier
+    assert merged_b[0].shared_at == aware_earlier
