@@ -183,7 +183,7 @@ class PansouAdapter(Adapter):
                     raw_source = str(item.get("source") or _ptype)
                     kind = "tg" if raw_source.startswith("tg:") else "pansou"
                     hits.append(
-                        RawHit(
+                        RawHit.fast_construct(
                             source=raw_source,
                             kind=kind,
                             url=url,

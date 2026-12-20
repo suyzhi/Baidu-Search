@@ -17,6 +17,7 @@ from ..core.models import PanType
 #      under NFKC normalization
 _EMPTY_SPLIT = SplitResult(scheme="", netloc="", path="", query="", fragment="")
 _SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://(.*)$", re.S)
+_SIMPLE_HOST_RE = re.compile(r"[A-Za-z0-9.-]+")
 
 
 def safe_urlsplit(url: str) -> SplitResult:
@@ -41,9 +42,8 @@ def safe_hostname(url: str) -> str:
         start = 8 if url[4] == "s" else 7
         slash = url.find("/", start)
         netloc = url[start:] if slash < 0 else url[start:slash]
-        if netloc and ":" not in netloc and "@" not in netloc and "?" not in netloc and "#" not in netloc:
-            if netloc.isascii():
-                return netloc.lower()
+        if netloc and _SIMPLE_HOST_RE.fullmatch(netloc):
+            return netloc.lower()
     try:
         return (urlsplit(url).hostname or "").lower()
     except ValueError:
@@ -376,40 +376,58 @@ def detect_pan_type(url: str) -> PanType:
     return _pan_from_host(safe_hostname(url))
 
 
+_FAST_SKIP_PANS = frozenset({
+    PanType.OTHER, PanType.DIRECT, PanType.MEGA, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MOBILE,
+})
+_BAIDU_CLEAN_SURL_RE = re.compile(r"^/s/([A-Za-z0-9_-]+)$")
+
+
 def fast_classify_url(url: str) -> tuple[PanType, str | None, str | None, str | None]:
     """单遍解析常见干净网盘 URL，一次返回 (pan_type, surl, key, norm_url)。
 
-    对需要复杂拆解的 URL（含 query/fragment/baidu/magnet/非标准主机）返回
+    对需要复杂拆解的 URL（含 query/fragment/magnet/非标准主机）返回
     (pan_type, None, None, None)，交由调用方走完整通用路径，行为 100% 一致。
     """
     if not url:
         return PanType.OTHER, None, None, None
-    low_prefix = url[:7].lower()
-    if low_prefix == "magnet:":
-        return PanType.MAGNET, None, None, None
-    if low_prefix == "ed2k://":
-        return PanType.ED2K, None, None, None
-    if (
-        url.startswith(("https://", "http://"))
-        and "?" not in url
-        and "#" not in url
-        and "@" not in url
-    ):
-        start = 8 if url[4] == "s" else 7
-        slash = url.find("/", start)
-        if slash > start:
-            raw_host = url[start:slash]
-            if ":" not in raw_host and raw_host.isascii():
-                host = raw_host.lower()
-                pan = _pan_from_host(host)
-                if pan in (PanType.OTHER, PanType.BAIDU, PanType.DIRECT, PanType.MEGA, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MOBILE):
+    c0 = url[0]
+    if c0 == "h" or c0 == "H":
+        if (
+            url.startswith(("https://", "http://"))
+            and "?" not in url
+            and "#" not in url
+            and "&" not in url
+            and "@" not in url
+        ):
+            start = 8 if url[4] == "s" else 7
+            slash = url.find("/", start)
+            if slash > start:
+                raw_host = url[start:slash]
+                if _SIMPLE_HOST_RE.fullmatch(raw_host):
+                    host = raw_host.lower()
+                    pan = _EXACT_HOST_MAP.get(host)
+                    if pan is None:
+                        pan = _pan_from_host(host)
+                    if pan in _FAST_SKIP_PANS:
+                        return pan, None, None, None
+                    path = url[slash:].rstrip("/")
+                    if "%" in path or not path.isascii():
+                        return pan, None, None, None
+                    if pan is PanType.BAIDU:
+                        m = _BAIDU_CLEAN_SURL_RE.match(path)
+                        if m:
+                            surl = m.group(1)
+                            return pan, surl, f"baidu:{surl}", f"https://pan.baidu.com/s/{surl}"
+                        return pan, None, None, None
+                    if path:
+                        return pan, None, f"{pan.value}:{host}{path}", url
                     return pan, None, None, None
-                path = url[slash:].rstrip("/")
-                if "%" in path or not path.isascii():
-                    return pan, None, None, None
-                if path:
-                    return pan, None, f"{pan.value}:{host}{path}", url
-                return pan, None, None, None
+    else:
+        low_prefix = url[:7].lower()
+        if low_prefix == "magnet:":
+            return PanType.MAGNET, None, None, None
+        if low_prefix == "ed2k://":
+            return PanType.ED2K, None, None, None
     return detect_pan_type(url), None, None, None
 
 
@@ -609,7 +627,7 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
         slash = url.find("/", start)
         if slash > start:
             host = url[start:slash]
-            if ":" not in host and host.isascii():
+            if _SIMPLE_HOST_RE.fullmatch(host):
                 path = url[slash:].rstrip("/")
                 if path:
                     return f"{pan_type.value}:{host.lower()}{path}"

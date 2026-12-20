@@ -7,7 +7,7 @@ import asyncio
 import httpx
 
 from ..core.config import cfg_float, cfg_int, pan_errno_config, verify_cfg
-from ..core.http import DEFAULT_UA, RateLimiter
+from ..core.http import DEFAULT_UA, RateLimiter, default_ssl_context
 from ..core.models import PanType, Resource, Status, VerifyResult
 from .baidu import BaiduVerifier
 from .base import HttpSignal, ServiceCircuit, ServiceVerifier, capture_http_signals
@@ -50,6 +50,15 @@ class VerifierPool:
         self.limiters = {v.name: RateLimiter(v.qps) for v in self.verifiers}
         for v in self.verifiers:
             v.limiter = self.limiters[v.name]
+        # O(1) 网盘类型 → 验活器映射，避免对每条资源线性扫描全部验活器
+        self._by_pan: dict[PanType, ServiceVerifier] = {}
+        for pt in PanType:
+            if pt is PanType.BAIDU:
+                continue
+            for v in self.verifiers:
+                if v.supports(pt):
+                    self._by_pan[pt] = v
+                    break
 
         circuit_threshold = max(1, cfg_int(vcfg, "circuit_threshold", 5))
         raw_cds = vcfg.get("circuit_cooldowns")
@@ -82,6 +91,7 @@ class VerifierPool:
             timeout=self.timeout,
             follow_redirects=True,
             http2=True,
+            verify=default_ssl_context(),
             headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
         )
         await self.baidu.__aenter__()
@@ -98,15 +108,10 @@ class VerifierPool:
 
     # ---- 能力查询 ----
     def supports(self, pan_type: PanType) -> bool:
-        if pan_type is PanType.BAIDU:
-            return True
-        return any(v.supports(pan_type) for v in self.verifiers)
+        return pan_type is PanType.BAIDU or pan_type in self._by_pan
 
     def _service_for(self, pan_type: PanType) -> ServiceVerifier | None:
-        for v in self.verifiers:
-            if v.supports(pan_type):
-                return v
-        return None
+        return self._by_pan.get(pan_type)
 
     def _service_name(self, pan_type: PanType) -> str | None:
         if pan_type is PanType.BAIDU:
@@ -403,27 +408,72 @@ class VerifierPool:
             return fallback
         return None
 
+    def _can_batch_cache(self) -> bool:
+        """仅当缓存支持批量查询、cached_result 未被覆写/monkeypatch，且 VerifyCache 子类未仅覆写 get() 时启用批量查询。"""
+        if not callable(getattr(self.cache, "get_many", None)):
+            return False
+        if (
+            type(self).cached_result is not _DEFAULT_CACHED_RESULT
+            or "cached_result" in self.__dict__
+        ):
+            return False
+        if (
+            isinstance(self.cache, VerifyCache)
+            and type(self.cache).get is not _DEFAULT_CACHE_GET
+            and type(self.cache).get_many is _DEFAULT_CACHE_GET_MANY
+        ):
+            return False
+        return True
+
     def prefetch(self, resources: list[Resource], *, limit: int = 0) -> int:
         """为（已按相关性排好的）资源提前发起联网验活，返回新发起的数量。
 
         limit>0 时整个搜索里提前验活的总数不超过 limit，剩余预算留给慢源的结果。
         """
-        started = 0
+        if limit > 0 and self._early_used >= limit:
+            return 0
+        candidates: list[Resource] = []
+        seen_early_keys: set[tuple[str, str | None]] = set()
         for res in resources:
-            if limit > 0 and self._early_used >= limit:
-                break
             key = self._early_key(res)
-            if key in self._early or not self.supports(res.pan_type):
+            if key in self._early or key in seen_early_keys or not self.supports(res.pan_type):
                 continue
             if self._lookup_early(res) is not None:
                 continue
             if self._is_circuit_open(res):
                 continue
-            if self.cached_result(res) is not None:
+            seen_early_keys.add(key)
+            candidates.append(res)
+        if not candidates:
+            return 0
+        # 批量一次 SQLite 查询跳过已缓存条目，避免循环逐条查库（若 cached_result 被覆写/monkeypatch 则走原方法）
+        batch_cached: dict[tuple[str, str | None], VerifyResult] = {}
+        use_batch = self._can_batch_cache()
+        if use_batch:
+            pairs = [
+                (cache_key, res.pwd)
+                for res in candidates
+                if (cache_key := (res.surl if res.pan_type is PanType.BAIDU else res.key))
+            ]
+            if pairs:
+                batch_cached = self.cache.get_many(pairs)
+
+        started = 0
+        for res in candidates:
+            if limit > 0 and self._early_used >= limit:
+                break
+            key = self._early_key(res)
+            if key in self._early or self._lookup_early(res) is not None:
+                continue
+            if use_batch:
+                pair = (res.surl if res.pan_type is PanType.BAIDU else res.key, res.pwd)
+                if pair in batch_cached:
+                    continue
+            elif self.cached_result(res) is not None:
                 continue
             self._early_used += 1
             # 在副本上验：各帧/收尾的 Resource 是重新构建的对象，结果按键回填
-            task = asyncio.create_task(self.verify(res.model_copy(), use_cache=False))
+            task = asyncio.create_task(self.verify(res.fast_clone(), use_cache=False))
             self._early[key] = task
             self._early_by_key.setdefault(res.key, task)
             started += 1
@@ -438,7 +488,10 @@ class VerifierPool:
         task = self._lookup_early(res)
         if task is None or not task.done() or task.cancelled() or task.exception():
             return None
-        return self._adjust_early_result(res, task.result())
+        early_res = task.result()
+        if isinstance(early_res, VerifyResult):
+            early_res = early_res.fast_clone()
+        return self._adjust_early_result(res, early_res)
 
     def _apply_early(self, res: Resource, result: VerifyResult) -> None:
         # 统计已在副本验活时计过，这里只回填
@@ -469,12 +522,15 @@ class VerifierPool:
         （新结论照常写回缓存，供 verify --no-cache 与手动单卡复验使用）。
         """
         bypass_cache = no_cache or (not use_cache)
+        use_batch = not bypass_cache and self._can_batch_cache()
         batch_cached: dict[tuple[str, str | None], VerifyResult] = {}
-        if not bypass_cache and hasattr(self.cache, "get_many"):
+        if use_batch:
             pairs = [
-                (res.surl if res.pan_type is PanType.BAIDU else res.key, res.pwd)
+                (cache_key, res.pwd)
                 for res in resources
-                if self.supports(res.pan_type) and self._lookup_early(res) is None
+                if self.supports(res.pan_type)
+                and self._lookup_early(res) is None
+                and (cache_key := (res.surl if res.pan_type is PanType.BAIDU else res.key))
             ]
             if pairs:
                 batch_cached = self.cache.get_many(pairs)
@@ -490,12 +546,13 @@ class VerifierPool:
                 if early is not None:
                     awaiting.append((res, early))
                     continue
-                cache_pair = (res.surl if res.pan_type is PanType.BAIDU else res.key, res.pwd)
-                cached = (
-                    batch_cached.get(cache_pair)
-                    if batch_cached
-                    else self.cached_result(res)
-                )
+                if use_batch:
+                    cache_key = res.surl if res.pan_type is PanType.BAIDU else res.key
+                    cached = batch_cached.get((cache_key, res.pwd)) if cache_key else None
+                    if cached is not None and isinstance(cached, VerifyResult):
+                        cached = cached.fast_clone()
+                else:
+                    cached = self.cached_result(res)
                 if cached is not None:
                     self._apply_cached(res, cached)
                     continue
@@ -534,7 +591,10 @@ class VerifierPool:
             timed_out = True
         for res, task in awaiting:
             if task.done() and not task.cancelled() and not task.exception():
-                self._apply_early(res, task.result())
+                early_res = task.result()
+                if isinstance(early_res, VerifyResult):
+                    early_res = early_res.fast_clone()
+                self._apply_early(res, early_res)
         if timed_out:
             for res in [*pending, *(r for r, _ in awaiting)]:
                 if res.verify is not None:
@@ -551,6 +611,11 @@ class VerifierPool:
                     method="error",
                     note="校验异常，未取得结果",
                 )
+
+
+_DEFAULT_CACHED_RESULT = VerifierPool.cached_result
+_DEFAULT_CACHE_GET = VerifyCache.get
+_DEFAULT_CACHE_GET_MANY = VerifyCache.get_many
 
 
 def prune(

@@ -5,25 +5,50 @@ from __future__ import annotations
 import asyncio
 from typing import Optional
 
-import httpx
 import typer
 from rich.markup import escape
 
-from ..index.harvest import (
-    UA,
-    append_channels,
-    harvest_tgnav,
-    load_candidate_file,
-    verify_many,
-)
-from ..index.parser import load_channels
-from ..index.store import TgIndex
-from ..parsing.routing import VERTICAL_KEYWORDS
 from .render import console
 
 channels_app = typer.Typer(help="TG 频道采收：从导航站找候选 → 价值校验 → 追加进清单")
 
 _VALID_SOURCES = ("tgnav", "file")
+
+
+def __getattr__(name: str):
+    if name == "load_channels":
+        from ..index.parser import load_channels
+
+        globals()["load_channels"] = load_channels
+        return load_channels
+    if name == "verify_many":
+        from ..index.harvest import verify_many
+
+        globals()["verify_many"] = verify_many
+        return verify_many
+    if name == "harvest_tgnav":
+        from ..index.harvest import harvest_tgnav
+
+        globals()["harvest_tgnav"] = harvest_tgnav
+        return harvest_tgnav
+    if name == "append_channels":
+        from ..index.harvest import append_channels
+
+        globals()["append_channels"] = append_channels
+        return append_channels
+    if name == "load_candidate_file":
+        from ..index.harvest import load_candidate_file
+
+        globals()["load_candidate_file"] = load_candidate_file
+        return load_candidate_file
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve(name: str):
+    val = globals().get(name)
+    if val is None:
+        val = __getattr__(name)
+    return val
 
 
 @channels_app.command("harvest")
@@ -46,20 +71,25 @@ def channels_harvest(
         console.print("[red]--source file 需要同时给 --file[/red]")
         raise typer.Exit(1)
 
-    existing_channels = set(load_channels())
+    existing_channels = set(_resolve("load_channels")())
 
     async def _run() -> None:
         if source_norm == "file":
             assert cand_file is not None
-            cands = load_candidate_file(cand_file)
+            cands = _resolve("load_candidate_file")(cand_file)
         else:
+            import httpx
+            from ..core.http import default_ssl_context
+            from ..index.harvest import UA
+
             async with httpx.AsyncClient(
                 follow_redirects=True,
                 http2=True,
                 timeout=20,
+                verify=default_ssl_context(),
                 headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
             ) as client:
-                by_v = await harvest_tgnav(client)
+                by_v = await _resolve("harvest_tgnav")(client)
             cands = [c for chans in by_v.values() for c in chans]
             console.print(
                 f"[dim]tgnav 采收 {len(cands)} 个候选："
@@ -74,7 +104,7 @@ def channels_harvest(
                 f"链接={hit.links:<4} {escape(hit.vertical)}"
             )
 
-        result = await verify_many(
+        result = await _resolve("verify_many")(
             cands,
             concurrency=concurrency,
             min_links=min_links,
@@ -87,7 +117,7 @@ def channels_harvest(
         )
         console.print(f"按垂直领域：{escape(str(result.by_vertical))}")
         if save and result.kept:
-            path = append_channels(result.kept)
+            path = _resolve("append_channels")(result.kept)
             console.print(
                 f"[green]已追加到 {escape(str(path))}[/green]；接着跑 pansearch index crawl --pages 3 入库"
             )
@@ -98,7 +128,10 @@ def channels_harvest(
 @channels_app.command("stats")
 def channels_stats() -> None:
     """频道清单与索引的概况（只读模式）。"""
-    channels = load_channels()
+    from ..index.store import TgIndex
+    from ..parsing.routing import VERTICAL_KEYWORDS
+
+    channels = _resolve("load_channels")()
     try:
         with TgIndex(read_only=True) as index:
             info = index.stats(fast=True)

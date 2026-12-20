@@ -12,6 +12,13 @@ from .logging import get_logger
 
 logger = get_logger(__name__)
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def yaml_load(text: str):
+    """使用 libyaml C 加速解析器（CSafeLoader）解析 YAML，不可用时自动退回 SafeLoader。"""
+    return yaml.load(text, Loader=_YAML_LOADER)
+
 # src/pansearch/core/config.py -> parents[3] 为仓库根目录
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -87,7 +94,7 @@ def _load(name: str) -> dict:
         if name == "sources.yaml":
             logger.warning("配置文件不存在，将使用内置默认值：%s", path)
         return {}
-    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return yaml_load(path.read_text(encoding="utf-8")) or {}
 
 
 @lru_cache(maxsize=1)
@@ -225,4 +232,5 @@ __all__ = [
     "verify_cfg",
     "verify_db_path",
     "verify_ttl_hours",
+    "yaml_load",
 ]

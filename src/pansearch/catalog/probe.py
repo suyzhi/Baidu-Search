@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from ..core.http import DEFAULT_UA
+from ..core.http import DEFAULT_UA, default_ssl_context
 from .patterns import (
     SEARCH_PATTERNS,
     count_result_links,
@@ -192,6 +192,7 @@ async def probe_many(
     async with httpx.AsyncClient(
         follow_redirects=True,
         http2=True,
+        verify=default_ssl_context(),
         headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6"},
     ) as client:
         async def one(d: str) -> ProbeResult:

@@ -149,13 +149,13 @@ class RawHit(BaseModel):
             "query": query,
             "rank": rank,
         })
-        object.__setattr__(m, "__pydantic_fields_set__", set(_RAWHIT_FIELDS))
+        object.__setattr__(m, "__pydantic_fields_set__", _RAWHIT_FIELDS_SET.copy())
         object.__setattr__(m, "__pydantic_extra__", None)
         object.__setattr__(m, "__pydantic_private__", None)
         return m
 
 
-_RAWHIT_FIELDS = frozenset(RawHit.model_fields)
+_RAWHIT_FIELDS_SET = set(RawHit.model_fields)
 
 
 class VerifyResult(BaseModel):
@@ -172,6 +172,15 @@ class VerifyResult(BaseModel):
     # 百度 share/verify 与 115 receive_code 会校验；夸克/阿里/天翼的接口不校验提取码，
     # 所以不能用"码已验证"来宣称它们可用。
     pwd_verified: bool = False
+
+    def fast_clone(self) -> VerifyResult:
+        """零校验浅拷贝（所有字段均不可变，等价 deepcopy 且快 ~50 倍）。"""
+        m = object.__new__(type(self))
+        object.__setattr__(m, "__dict__", self.__dict__.copy())
+        object.__setattr__(m, "__pydantic_fields_set__", self.__pydantic_fields_set__.copy())
+        object.__setattr__(m, "__pydantic_extra__", None)
+        object.__setattr__(m, "__pydantic_private__", None)
+        return m
 
 
 class Resource(BaseModel):
@@ -249,7 +258,40 @@ class Resource(BaseModel):
             "work_group": None,
             "group_size": 1,
         })
-        object.__setattr__(m, "__pydantic_fields_set__", set(_RESOURCE_FIELDS))
+        object.__setattr__(m, "__pydantic_fields_set__", _RESOURCE_FIELDS_SET.copy())
+        object.__setattr__(m, "__pydantic_extra__", None)
+        object.__setattr__(m, "__pydantic_private__", None)
+        return m
+
+    def fast_clone(self) -> Resource:
+        """深拷贝单条 Resource（复制全部可变列表与 VerifyResult，替代极慢的 copy.deepcopy）。"""
+        d = self.__dict__
+        v = d["verify"]
+        m = object.__new__(type(self))
+        object.__setattr__(m, "__dict__", {
+            "key": d["key"],
+            "pan_type": d["pan_type"],
+            "url": d["url"],
+            "surl": d["surl"],
+            "pwd": d["pwd"],
+            "title": d["title"],
+            "size": d["size"],
+            "shared_at": d["shared_at"],
+            "sources": list(d["sources"]),
+            "kinds": list(d["kinds"]),
+            "origins": list(d["origins"]),
+            "hit_count": d["hit_count"],
+            "from_primary": d["from_primary"],
+            "queries": list(d["queries"]),
+            "titles": list(d["titles"]),
+            "relevance": d["relevance"],
+            "rrf": d["rrf"],
+            "verify": v.fast_clone() if isinstance(v, VerifyResult) else v,
+            "score": d["score"],
+            "work_group": d["work_group"],
+            "group_size": d["group_size"],
+        })
+        object.__setattr__(m, "__pydantic_fields_set__", self.__pydantic_fields_set__.copy())
         object.__setattr__(m, "__pydantic_extra__", None)
         object.__setattr__(m, "__pydantic_private__", None)
         return m
@@ -311,4 +353,4 @@ class Resource(BaseModel):
         }
 
 
-_RESOURCE_FIELDS = frozenset(Resource.model_fields)
+_RESOURCE_FIELDS_SET = set(Resource.model_fields)

@@ -8,11 +8,13 @@ from pathlib import Path
 
 import yaml
 
-from ..core.config import CONFIG_DIR, config_dir
+from ..core.config import CONFIG_DIR, config_dir, yaml_load
 from ..parsing.normalize import safe_hostname
 
 CATALOG_PATH = CONFIG_DIR / "sites.yaml"
 _INITIAL_CATALOG_PATH = CATALOG_PATH
+_YIELD_RE = re.compile(r"yield=(\d+)")
+_CATALOG_CACHE: dict[str, tuple[int, int, tuple[SiteEntry, ...]]] = {}
 
 # 常见二级公共后缀：推导简短站点名时整段剥离，避免把 example.com.cn 算成 "com"
 _MULTI_TLDS = frozenset({
@@ -75,7 +77,7 @@ class SiteEntry:
     @property
     def link_yield(self) -> int:
         """探测时实测到的"详情页链接产出"（写在 note 里，如 "yield=16"）。"""
-        m = re.search(r"yield=(\d+)", self.note or "")
+        m = _YIELD_RE.search(self.note or "")
         return int(m.group(1)) if m else 0
 
     def to_dict(self) -> dict:
@@ -135,12 +137,34 @@ def validate_entry(entry: SiteEntry) -> list[str]:
     return errors
 
 
+def _clone_entry(entry: SiteEntry) -> SiteEntry:
+    return SiteEntry(
+        name=entry.name,
+        domain=entry.domain,
+        search=entry.search,
+        result_re=entry.result_re,
+        verticals=list(entry.verticals),
+        verified=entry.verified,
+        note=entry.note,
+    )
+
+
 def load_catalog(path: str | Path | None = None) -> list[SiteEntry]:
     file = Path(path) if path is not None else _default_catalog_path()
-    if not file.exists():
+    try:
+        st = file.stat()
+    except OSError:
         return []
-    data = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
-    return [SiteEntry.from_dict(d) for d in (data.get("sites") or [])]
+    key = str(file.resolve())
+    cached = _CATALOG_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return [_clone_entry(e) for e in cached[2]]
+    data = yaml_load(file.read_text(encoding="utf-8")) or {}
+    entries = tuple(SiteEntry.from_dict(d) for d in (data.get("sites") or []))
+    if len(_CATALOG_CACHE) > 8:
+        _CATALOG_CACHE.clear()
+    _CATALOG_CACHE[key] = (st.st_mtime_ns, st.st_size, entries)
+    return [_clone_entry(e) for e in entries]
 
 
 def save_catalog(sites: list[SiteEntry], path: str | Path | None = None) -> Path:
@@ -160,6 +184,7 @@ def save_catalog(sites: list[SiteEntry], path: str | Path | None = None) -> Path
         + yaml.safe_dump(payload, allow_unicode=True, sort_keys=False, width=200),
         encoding="utf-8",
     )
+    _CATALOG_CACHE.pop(str(file.resolve()), None)
     return file
 
 

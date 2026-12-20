@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import ssl
+import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -11,6 +14,46 @@ DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+_SSL_LOCK = threading.Lock()
+_SSL_CONTEXTS: dict[tuple[bool, str, str], ssl.SSLContext] = {}
+
+
+def default_ssl_context(*, http2: bool = True) -> ssl.SSLContext:
+    """进程内按 (http2, SSL_CERT_FILE, SSL_CERT_DIR) 复用 CA 证书与 ALPN 配置对齐 httpx 默认行为的 SSLContext。
+
+    避免每次建 httpx.AsyncClient 重复加载 CA 证书库（省 ~30ms/次），
+    同时尊重 SSL_CERT_FILE / SSL_CERT_DIR / certifi.where() 并隔离 http2=True/False 的 ALPN 配置。
+    """
+    cert_file = os.environ.get("SSL_CERT_FILE", "")
+    cert_dir = os.environ.get("SSL_CERT_DIR", "")
+    key = (bool(http2), cert_file, cert_dir)
+    ctx = _SSL_CONTEXTS.get(key)
+    if ctx is not None:
+        return ctx
+    with _SSL_LOCK:
+        ctx = _SSL_CONTEXTS.get(key)
+        if ctx is not None:
+            return ctx
+        if cert_file:
+            ctx = ssl.create_default_context(cafile=cert_file)
+        elif cert_dir:
+            ctx = ssl.create_default_context(capath=cert_dir)
+        else:
+            try:
+                import certifi
+
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:  # noqa: BLE001
+                ctx = ssl.create_default_context()
+        try:
+            ctx.set_alpn_protocols(["http/1.1", "h2"] if http2 else ["http/1.1"])
+        except NotImplementedError:
+            pass
+        if len(_SSL_CONTEXTS) > 16:
+            _SSL_CONTEXTS.clear()
+        _SSL_CONTEXTS[key] = ctx
+        return ctx
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -106,4 +149,4 @@ class RateLimiter:
             self._next = now + self.interval
 
 
-__all__ = ["DEFAULT_UA", "RateLimiter", "parse_retry_after"]
+__all__ = ["DEFAULT_UA", "RateLimiter", "default_ssl_context", "parse_retry_after"]

@@ -91,6 +91,45 @@ def _context_matches(other_tokens: list[str], context: tuple[str, ...]) -> bool:
     return False
 
 
+_ALIAS_INDEX_CACHE: tuple[dict, dict[str, tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool], ...]]] | None = None
+
+
+def _build_alias_index(
+    alias_map: dict,
+) -> dict[str, tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool], ...]]:
+    entries: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]] = []
+    for alias, spec in alias_map.items():
+        a_tokens = tuple(t for t in (normalize_text(p) for p in split_query(str(alias))) if t)
+        targets, context, exact_only = _parse_alias_spec(spec)
+        if not a_tokens or not targets:
+            continue
+        norm_targets = tuple(nt for target in targets if (nt := normalize_text(target)))
+        if not norm_targets:
+            continue
+        entries.append((a_tokens, norm_targets, context, exact_only))
+    # 最长优先：例如「血清合成器」「xfer serum」先于「血清」匹配，避免重复生成残缺串
+    entries.sort(key=lambda item: (-len(item[0]), -len(" ".join(item[0]))))
+    by_first: dict[str, list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]]] = {}
+    for entry in entries:
+        by_first.setdefault(entry[0][0], []).append(entry)
+    return {k: tuple(v) for k, v in by_first.items()}
+
+
+def _get_alias_index(
+    alias_map: dict, *, cacheable: bool
+) -> dict[str, tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool], ...]]:
+    global _ALIAS_INDEX_CACHE
+    if cacheable:
+        cached = _ALIAS_INDEX_CACHE
+        # 持有原 dict 强引用并用 `is` 比对，彻底杜绝 dict 释放后内存地址复用导致的缓存串味。
+        if cached is not None and cached[0] is alias_map:
+            return cached[1]
+        built = _build_alias_index(alias_map)
+        _ALIAS_INDEX_CACHE = (alias_map, built)
+        return built
+    return _build_alias_index(alias_map)
+
+
 def alias_queries(kw: str, *, aliases: dict | None = None) -> list[str]:
     """把查询里的中文俗称替换成实际检索词（按词边界、最长优先、支持语境门控）。
 
@@ -111,29 +150,36 @@ def alias_queries(kw: str, *, aliases: dict | None = None) -> list[str]:
         return []
     low = " ".join(tokens)
 
-    entries: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]] = []
-    for alias, spec in alias_map.items():
-        a_tokens = tuple(t for t in (normalize_text(p) for p in split_query(str(alias))) if t)
-        targets, context, exact_only = _parse_alias_spec(spec)
-        if not a_tokens or not targets:
+    by_first = _get_alias_index(alias_map, cacheable=(aliases is None))
+    # 收集查询中首词命中的候选别名并按最长优先排序，保持与全局最长优先完全等价的匹配顺序。
+    candidates: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]] = []
+    seen_first: set[str] = set()
+    for tok in tokens:
+        if tok in seen_first:
             continue
-        entries.append((a_tokens, targets, context, exact_only))
-
-    # 最长优先：例如「血清合成器」「xfer serum」先于「血清」匹配，避免重复生成残缺串
-    entries.sort(key=lambda item: (-len(item[0]), -len(" ".join(item[0]))))
+        seen_first.add(tok)
+        bucket = by_first.get(tok)
+        if bucket:
+            candidates.extend(bucket)
+    if not candidates:
+        return []
+    if len(seen_first) > 1:
+        candidates.sort(key=lambda item: (-len(item[0]), -len(" ".join(item[0]))))
 
     covered: set[int] = set()
     out: list[str] = []
     n_tok = len(tokens)
-    for a_tokens, targets, context, exact_only in entries:
+    for a_tokens, norm_targets, context, exact_only in candidates:
         span_len = len(a_tokens)
         if span_len > n_tok:
             continue
         for i in range(n_tok - span_len + 1):
-            span = set(range(i, i + span_len))
-            if span & covered:
+            if tokens[i] != a_tokens[0]:
                 continue
             if tuple(tokens[i : i + span_len]) != a_tokens:
+                continue
+            span = set(range(i, i + span_len))
+            if span & covered:
                 continue
             other_tokens = [tok for idx, tok in enumerate(tokens) if idx not in span]
             if context or exact_only:
@@ -151,10 +197,7 @@ def alias_queries(kw: str, *, aliases: dict | None = None) -> list[str]:
                 if not allowed:
                     continue
             covered.update(span)
-            for target in targets:
-                norm_target = normalize_text(target)
-                if not norm_target:
-                    continue
+            for norm_target in norm_targets:
                 replaced = " ".join([*tokens[:i], norm_target, *tokens[i + span_len :]]).strip()
                 if replaced and replaced != low:
                     out.append(replaced)

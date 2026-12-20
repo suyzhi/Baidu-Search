@@ -23,7 +23,7 @@ from collections.abc import Callable
 import httpx
 
 from ..core.config import cfg_float, cfg_int, errno_default, errno_map, verify_cfg
-from ..core.http import DEFAULT_UA, RateLimiter
+from ..core.http import DEFAULT_UA, RateLimiter, default_ssl_context
 from ..core.models import PanType, Resource, Status, VerifyResult
 from ..parsing.normalize import strip_leading_one
 from .base import format_size_bytes, observe_http_response
@@ -139,6 +139,7 @@ class BaiduVerifier:
             timeout=self.timeout,
             follow_redirects=True,
             http2=True,
+            verify=default_ssl_context(),
             headers={
                 "User-Agent": UA,
                 "Accept-Language": "zh-CN,zh;q=0.9",

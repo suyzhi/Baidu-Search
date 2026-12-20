@@ -87,8 +87,6 @@ _DLSITE_CODE_RE = re.compile(r"(?<![a-z0-9])rj\d{6,8}(?![a-z0-9])")
 # 通用站永远参与（不挑领域）
 GENERAL_VERTICAL = "general"
 
-_SPLIT = re.compile(r"[\s,，、/|·+]+")
-
 
 def _compile_keyword(word: str) -> re.Pattern[str] | None:
     """ASCII 特征词加词边界，防止 ape/mac/rom/ost/ui/daw/ova 在英文词内部误触发；
@@ -139,20 +137,17 @@ def _normalize_routing_query(kw: str | None) -> str:
     return " ".join(normalize_text(kw).split())
 
 
-def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
-    """返回查询命中的垂直领域，按命中强度排序。
-
-    命中强度 = 命中的特征词个数，长词加权（"4k hdr" 比 "4k" 更能说明问题）。
-    一个都没命中时返回 []，调用方应只使用通用站点。
-    """
-    text = _normalize_routing_query(kw)
+@lru_cache(maxsize=1024)
+def _classify_norm(text: str, max_verticals: int) -> tuple[str, ...]:
     if not text:
-        return []
+        return ()
     scores: dict[str, float] = {}
     for vertical, words in _lowered_keywords().items():
         score = 0.0
         covered: list[tuple[int, int]] = []
         for word, weight, pattern in words:
+            if word not in text:
+                continue
             spans = _find_spans(text, word, pattern)
             fresh = [
                 (s, e)
@@ -164,12 +159,24 @@ def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
                 covered.extend(fresh)
         if score:
             scores[vertical] = score
-    if _DLSITE_CODE_RE.search(text):
+    if "rj" in text and _DLSITE_CODE_RE.search(text):
         scores["asmr"] = scores.get("asmr", 0.0) + 2.0
     if not scores:
-        return []
+        return ()
     ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
-    return [v for v, _ in ranked[:max_verticals]]
+    return tuple(v for v, _ in ranked[:max_verticals])
+
+
+def classify(kw: str, *, max_verticals: int = 3) -> list[str]:
+    """返回查询命中的垂直领域，按命中强度排序。
+
+    命中强度 = 命中的特征词个数，长词加权（"4k hdr" 比 "4k" 更能说明问题）。
+    一个都没命中时返回 []，调用方应只使用通用站点。
+    """
+    text = _normalize_routing_query(kw)
+    if not text:
+        return []
+    return list(_classify_norm(text, max_verticals))
 
 
 def keyword_hints(kw: str) -> list[str]:

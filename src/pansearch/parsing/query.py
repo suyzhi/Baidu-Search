@@ -9,15 +9,33 @@ from datetime import datetime, timezone
 from functools import lru_cache
 
 from ..core.models import PanType
+from .t2s import t2s as _builtin_t2s
 
-# 简繁归一（可选依赖 opencc-purepy）：TG 频道里繁体标题很常见，
-# 「周杰倫」和「周杰伦」必须能互相命中。装不上就退化为不转换。
-try:  # pragma: no cover - 依赖是否存在由环境决定
-    from opencc_purepy import OpenCC as _OpenCC
+# 简繁归一：默认走内置零依赖 OpenCC 词表引擎（~23 KB 压缩内嵌、懒加载、C 级零分配快路径），
+# 免去启动时导入 opencc-purepy 产生的 ~30 MB 常驻内存与 ~40 ms 启动开销。
+# 保留 _T2S 兼容属性（若外部/测试显式替换 _T2S 为带 .convert() 的对象，仍会被尊重）。
+_T2S: object | None = None
 
-    _T2S = _OpenCC("t2s")
-except Exception:  # noqa: BLE001
-    _T2S = None
+_FW_MAP = {chr(c): unicodedata.normalize("NFKC", chr(c)) for c in range(0xFF01, 0xFF5F)}
+_FW_MAP["\u3000"] = " "
+_FW_MAP["\u2026"] = "..."
+_FW_RE = re.compile(r"[\uff01-\uff5e\u3000\u2026]")
+_FW_GET = _FW_MAP.__getitem__
+
+
+def _fw_repl(m: re.Match[str]) -> str:
+    return _FW_GET(m.group(0))
+
+
+def _fast_nfkc(text: str) -> str:
+    """常见中文全角标点/省略号走 3 区间 C 正则快路径，再由 unicodedata.is_normalized 兜底精确等价 NFKC。"""
+    if unicodedata.is_normalized("NFKC", text):
+        return text
+    if _FW_RE.search(text):
+        text = _FW_RE.sub(_fw_repl, text)
+        if unicodedata.is_normalized("NFKC", text):
+            return text
+    return unicodedata.normalize("NFKC", text)
 
 # 分隔符：空白 + 中英文标点 / 引号 / 括号。
 # 用户经常把标题原样粘进来（“三体”、"三体"、「沙丘」、《三体》全集、三体!），
@@ -153,17 +171,34 @@ def _segment(token: str) -> list[str]:
     return [*lead, rest, *tail] if rest else [*lead, *tail]
 
 
-@lru_cache(maxsize=32768)
+def _t2s_raw(text: str) -> str:
+    if not text or text.isascii():
+        return text
+    if _T2S is not None:
+        try:
+            return _T2S.convert(text)
+        except Exception:  # noqa: BLE001
+            return text
+    return _builtin_t2s(text)
+
+
+@lru_cache(maxsize=512)
 def _t2s(text: str) -> str:
-    if _T2S is None or not text or text.isascii():
-        return text
-    try:
-        return _T2S.convert(text)
-    except Exception:  # noqa: BLE001
-        return text
+    return _t2s_raw(text)
 
 
-@lru_cache(maxsize=32768)
+def normalize_text_uncached(text: str) -> str:
+    """无缓存版 normalize_text：供长正文摘要偏移映射使用，避免大文本污染全局 LRU 缓存。"""
+    s = str(text)
+    if s.isascii():
+        return s.lower().strip()
+    cleaned = _INVISIBLE_RE.sub("", s)
+    folded = _t2s_raw(cleaned)
+    folded = _fast_nfkc(folded)
+    return folded.casefold().strip()
+
+
+@lru_cache(maxsize=8192)
 def normalize_text(text: str) -> str:
     """繁→简 + NFKC 归一 + 去不可见字符 + 大小写折叠。"""
     s = str(text)
@@ -171,12 +206,11 @@ def normalize_text(text: str) -> str:
         return s.lower().strip()
     cleaned = _INVISIBLE_RE.sub("", s)
     folded = _t2s(cleaned)
-    if not unicodedata.is_normalized("NFKC", folded):
-        folded = unicodedata.normalize("NFKC", folded)
+    folded = _fast_nfkc(folded)
     return folded.casefold().strip()
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=2048)
 def _split_query(query: str) -> tuple[str, ...]:
     """把查询切成词（保留原始大小写），丢掉纯标点碎片。
 
@@ -185,7 +219,11 @@ def _split_query(query: str) -> tuple[str, ...]:
     无空格连写的通用词素会被剥开（见 _segment），否则「AutoCAD破解版」整串
     会被当成一个主题词，等于没分层。
     """
-    text = unicodedata.normalize("NFKC", _t2s(_INVISIBLE_RE.sub("", str(query)))).strip()
+    raw = str(query)
+    if raw.isascii():
+        text = raw.strip()
+    else:
+        text = _fast_nfkc(_t2s(_INVISIBLE_RE.sub("", raw))).strip()
     out: list[str] = []
     for token in _SPLIT.split(text):
         if not token or not any(ch.isalnum() for ch in token):
@@ -274,7 +312,7 @@ class QueryInfo:
     required: tuple[str, ...]
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=2048)
 def query_info(query: str) -> QueryInfo:
     terms = tuple(dict.fromkeys(t.casefold() for t in _split_query(query)))
     subjects = tuple(t for t in terms if t not in MODIFIERS and not t.isdigit())
@@ -306,7 +344,7 @@ def analyze(query: str) -> dict[str, list[str]]:
     }
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=4096)
 def has_informative_subject(norm_text: str) -> bool:
     """快速判断一段已归一化的标题是否包含至少一个实质主题词（非纯修饰词/纯数字）。
 
@@ -333,15 +371,19 @@ _URL_STRIP_RE = re.compile(r"https?://\S+|magnet:\?\S+")
 _PWD_PARAM_STRIP_RE = re.compile(r"[?&](?:pwd|password|code|public)=[^\s]+")
 
 
-@lru_cache(maxsize=32768)
-def matching_text(text: str) -> str:
-    """URL 和提取码不是标题证据，例如链接末尾的 c# 不能命中 C# 教程。"""
-    norm = normalize_text(text)
+def strip_url_noise(norm: str) -> str:
+    """剥离正文里已小写的 URL 与提取码查询串（URL 片段不能作为标题/词匹配证据）。"""
     if "http" in norm or "magnet:" in norm:
         norm = _URL_STRIP_RE.sub(" ", norm)
-    if "?" in norm or "&" in norm:
+    if "=" in norm and ("?" in norm or "&" in norm):
         norm = _PWD_PARAM_STRIP_RE.sub(" ", norm)
-    return norm.strip()
+    return norm
+
+
+@lru_cache(maxsize=8192)
+def matching_text(text: str) -> str:
+    """URL 和提取码不是标题证据，例如链接末尾的 c# 不能命中 C# 教程。"""
+    return strip_url_noise(normalize_text(text)).strip()
 
 
 # ---- 标题/正文结构切分与合集清单识别（准确度核心）----
@@ -372,7 +414,7 @@ _CATALOG_ITEM_RE = re.compile(r"(?:^|\s)(\d{1,3})\s*[.、)）]\s+")
 _HEAD_QUOTE_CHARS = frozenset("《「『\"'“‘")
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=4096)
 def split_headline_body(norm_text: str) -> tuple[str, str]:
     """把已归一化的资源文本切成 (主标题 headline, 描述正文 body)。
 
@@ -388,7 +430,7 @@ def split_headline_body(norm_text: str) -> tuple[str, str]:
     return norm_text, ""
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=4096)
 def clean_headline(headline: str) -> str:
     """剥离 TG 模板前缀（日期 / emoji / 名称： / 标题： / 媒体标签 / 装饰括号），暴露真正作品名。"""
     text = headline.strip()
@@ -397,7 +439,7 @@ def clean_headline(headline: str) -> str:
     for _ in range(6):
         prev = text
         c0 = text[0]
-        if not c0.isalnum():
+        if not ((c0.isascii() and c0.isalnum()) or "\u3400" <= c0 <= "\u9fff"):
             text = _HEAD_DECOR_RE.sub("", text)
             if not text:
                 break
@@ -407,7 +449,7 @@ def clean_headline(headline: str) -> str:
             if not text:
                 break
             c0 = text[0]
-            if not c0.isalnum():
+            if not ((c0.isascii() and c0.isalnum()) or "\u3400" <= c0 <= "\u9fff"):
                 text = _HEAD_DECOR_RE.sub("", text)
                 if not text:
                     break
@@ -434,7 +476,7 @@ def clean_headline(headline: str) -> str:
     return text
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=4096)
 def catalog_items(norm_text: str) -> tuple[str, ...]:
     """检测编号大合集清单（`1. 片A 2. 片B 3. 片C 4. 片D ...`），拆成逐条子项。
 
@@ -462,7 +504,7 @@ def catalog_items(norm_text: str) -> tuple[str, ...]:
     return tuple(items) if len(items) >= 4 else ()
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def _term_pattern(term: str) -> re.Pattern:
     if re.search(r"[\u3400-\u9fff]", term):
         # 与索引一致，中文名称里的标点/空白不改变名称。
@@ -501,9 +543,17 @@ def term_present_norm(norm_text: str, norm_term: str) -> bool:
         return False
     if norm_term in MODIFIERS:
         if norm_term.isascii():
-            return bool(_modifier_pattern(norm_term).search(norm_text))
+            return (norm_term in norm_text) and bool(_modifier_pattern(norm_term).search(norm_text))
         return norm_term in norm_text
-    if norm_term.isascii() and norm_term not in norm_text:
+    if norm_term.isascii():
+        if norm_term not in norm_text:
+            return False
+        return bool(_term_pattern(norm_term).search(norm_text))
+    # 非 ASCII（主要为中文词）：_term_pattern 允许字间插分隔符，故首尾字必在文中；
+    # 无数字后缀时原文直接包含整词即必命中，首字不在文中即必不命中，免去 90%+ 正则调用。
+    if not norm_term[-1].isdigit() and norm_term in norm_text:
+        return True
+    if norm_term[0] not in norm_text or norm_term[-1] not in norm_text:
         return False
     return bool(_term_pattern(norm_term).search(norm_text))
 
@@ -664,7 +714,7 @@ def _append_unique(items: list, value) -> None:
         items.append(value)
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def parse_query(raw: str) -> ParsedQuery:
     """解析内联搜索操作符，同时保持全部普通查询 100% 向后兼容。
 

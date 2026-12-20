@@ -5,25 +5,60 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import httpx
 import typer
 from rich import box
 from rich.markup import escape
 from rich.table import Table
 
-from ..adapters.apisources import load_apis
-from ..adapters.sitesearch import SiteSearchAdapter
-from ..catalog.health import SiteHealth
-from ..catalog.probe import UA, probe_domain, probe_many
-from ..catalog.store import SiteEntry, derive_site_name, load_catalog, save_catalog
-from ..index.parser import DEFAULT_CHANNELS_FILE, load_channels
-from ..index.store import TgIndex
-from ..parsing.routing import VERTICAL_KEYWORDS, classify
 from .render import console, truncate
 
+if TYPE_CHECKING:
+    from ..catalog.store import SiteEntry
+
 sites_app = typer.Typer(help="资源站目录：探测 / 列表 / 健康度 / 垂直路由")
+
+
+def __getattr__(name: str):
+    if name == "probe_many":
+        from ..catalog.probe import probe_many
+
+        globals()["probe_many"] = probe_many
+        return probe_many
+    if name == "probe_domain":
+        from ..catalog.probe import probe_domain
+
+        globals()["probe_domain"] = probe_domain
+        return probe_domain
+    if name == "load_catalog":
+        from ..catalog.store import load_catalog
+
+        globals()["load_catalog"] = load_catalog
+        return load_catalog
+    if name == "save_catalog":
+        from ..catalog.store import save_catalog
+
+        globals()["save_catalog"] = save_catalog
+        return save_catalog
+    if name == "load_apis":
+        from ..adapters.apisources import load_apis
+
+        globals()["load_apis"] = load_apis
+        return load_apis
+    if name == "load_channels":
+        from ..index.parser import load_channels
+
+        globals()["load_channels"] = load_channels
+        return load_channels
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve(name: str):
+    val = globals().get(name)
+    if val is None:
+        val = __getattr__(name)
+    return val
 
 
 def _merge_verticals(prev: SiteEntry | None, incoming: list[str]) -> list[str]:
@@ -40,7 +75,7 @@ def sites_list(
     vertical: Optional[str] = typer.Option(None, "--vertical", "-v", help="只看某个垂直领域"),
 ) -> None:
     """列出资源站目录。"""
-    catalog = load_catalog()
+    catalog = _resolve("load_catalog")()
     if not catalog:
         console.print("[yellow]目录为空。用 pansearch sites probe <域名...> 探测并写入。[/yellow]")
         return
@@ -84,11 +119,13 @@ def sites_probe(
         else:
             console.print(f"  [dim]✗ {escape(f'{r.domain:<26}')} {escape(str(r.error or ''))}[/dim]")
 
-    results = asyncio.run(probe_many(domains, concurrency=concurrency, on_result=show))
+    results = asyncio.run(_resolve("probe_many")(domains, concurrency=concurrency, on_result=show))
     good = [r for r in results if r.ok]
 
     if save and good:
-        existing = {e.host: e for e in load_catalog()}
+        from ..catalog.store import SiteEntry, derive_site_name
+
+        existing = {e.host: e for e in _resolve("load_catalog")()}
         for r in good:
             prev = existing.get(r.domain)
             existing[r.domain] = SiteEntry(
@@ -100,7 +137,7 @@ def sites_probe(
                 verified=True,
                 note=f"probe {r.template} yield={r.link_yield}",
             )
-        path = save_catalog(list(existing.values()))
+        path = _resolve("save_catalog")(list(existing.values()))
         console.print(f"[green]已写入 {escape(str(path))}[/green]（{len(good)} 个可用）")
     elif save:
         console.print("[yellow]没有探到可用模板，目录未改动。[/yellow]")
@@ -132,7 +169,12 @@ def sites_probe_all(
         verticals = [v for v in parts[1].split(",") if v] if len(parts) > 1 else ["general"]
         cands.append((parts[0], verticals or ["general"]))
 
-    existing = {e.host: e for e in load_catalog()}
+    import httpx
+    from ..catalog.probe import UA
+    from ..catalog.store import SiteEntry, derive_site_name
+    from ..core.http import default_ssl_context
+
+    existing = {e.host: e for e in _resolve("load_catalog")()}
     known = len(existing)
     console.print(f"[cyan]探测 {len(cands)} 个候选（并发 {concurrency}，每域名预算 {budget:.0f}s）…[/cyan]")
 
@@ -141,17 +183,19 @@ def sites_probe_all(
         lock = asyncio.Lock()
         ok = 0
         done = 0
+        probe_dom = _resolve("probe_domain")
 
         async with httpx.AsyncClient(
             follow_redirects=True,
             http2=True,
             timeout=20,
+            verify=default_ssl_context(),
             headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6"},
         ) as client:
             async def one(domain: str, verticals: list[str]) -> None:
                 nonlocal ok, done
                 async with sem:
-                    result = await probe_domain(client, domain, budget=budget)
+                    result = await probe_dom(client, domain, budget=budget)
                 async with lock:
                     done += 1
                     if result.ok and result.result_re and result.link_yield > 0:
@@ -183,7 +227,7 @@ def sites_probe_all(
 
             await asyncio.gather(*(one(d, v) for d, v in cands))
 
-        saved = save_catalog(list(existing.values()))
+        saved = _resolve("save_catalog")(list(existing.values()))
         kept = [e for e in existing.values() if e.verified]
         console.print(
             f"\n本轮通过 [bold green]{ok}[/bold green]/{len(cands)}"
@@ -199,6 +243,8 @@ def sites_health(
     reset: bool = typer.Option(False, "--reset", help="清空健康度记录"),
 ) -> None:
     """查看/重置站点健康度（连续失败的站会被自动跳过）。"""
+    from ..catalog.health import SiteHealth
+
     with SiteHealth() as health:
         if reset:
             removed = health.clear()
@@ -234,6 +280,9 @@ def sites_route(
     keyword: str = typer.Argument(..., help="查询词，看它会走哪些垂直领域和站点"),
 ) -> None:
     """预览一次查询的垂直路由结果（不实际发请求）。"""
+    from ..adapters.sitesearch import SiteSearchAdapter
+    from ..parsing.routing import classify
+
     verticals = classify(keyword)
     console.print(
         f"查询 [bold]{escape(keyword)}[/bold] -> 垂直领域 "
@@ -252,7 +301,11 @@ def sites_route(
 @sites_app.command("coverage")
 def sites_coverage() -> None:
     """看各垂直领域的覆盖情况：资源站 + TG 频道。"""
-    catalog = load_catalog()
+    from ..index.parser import DEFAULT_CHANNELS_FILE
+    from ..index.store import TgIndex
+    from ..parsing.routing import VERTICAL_KEYWORDS
+
+    catalog = _resolve("load_catalog")()
     sites_by_v: dict[str, int] = {}
     for entry in catalog:
         for v in entry.verticals or ["general"]:
@@ -284,7 +337,7 @@ def sites_coverage() -> None:
         total_msgs = 0
 
     apis_by_v: dict[str, int] = {}
-    for api in load_apis():
+    for api in _resolve("load_apis")():
         for v in str(api.get("vertical") or "").split(","):
             v = v.strip()
             if v:
@@ -316,7 +369,7 @@ def sites_coverage() -> None:
     console.print(table)
     console.print(
         f"[dim]资源站 {len(catalog)} 个 ｜ API {sum(apis_by_v.values())} 个 ｜ "
-        f"TG 频道 {len(load_channels())} 个 ｜ 索引 {total_msgs} 条消息[/dim]"
+        f"TG 频道 {len(_resolve('load_channels')())} 个 ｜ 索引 {total_msgs} 条消息[/dim]"
     )
     console.print("[dim]注：TG 频道只有采收来的那部分带垂直标注，其余按影视/通用计。[/dim]")
 

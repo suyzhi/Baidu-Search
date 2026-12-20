@@ -24,8 +24,8 @@ DEFAULT_DB = CACHE_DIR / "tg_index.sqlite3"
 _INITIAL_DEFAULT_DB = DEFAULT_DB
 _KEEP = object()  # mark_channel：保持原值
 
-# SQLite 性能 PRAGMA：128MB 页缓存 + 2GB 内存映射 I/O（15GB 索引热页零系统调用）
-_SQLITE_CACHE_KB = 131072
+# SQLite 性能 PRAGMA：16MB 私有页缓存 + 2GB 内存映射 I/O（依赖 OS 统一页缓存，避免 128MB×N 进程 RSS 膨胀）
+_SQLITE_CACHE_KB = 16384
 _SQLITE_MMAP_BYTES = 2 * 1024 * 1024 * 1024
 
 
@@ -37,11 +37,14 @@ def _apply_pragmas(
     db_path: Path,
 ) -> None:
     conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-    for stmt in (
+    stmts = [
         f"PRAGMA cache_size=-{_SQLITE_CACHE_KB}",
         f"PRAGMA mmap_size={_SQLITE_MMAP_BYTES}",
         "PRAGMA temp_store=MEMORY",
-    ):
+    ]
+    if read_only:
+        stmts.append("PRAGMA query_only=ON")
+    for stmt in stmts:
         try:
             conn.execute(stmt)
         except sqlite3.Error:
@@ -79,7 +82,6 @@ CREATE TABLE IF NOT EXISTS tg_messages (
     tokens     TEXT,               -- FTS5 的 CJK bigram 编码（见 index/text.py）
     PRIMARY KEY (channel, msg_id)
 );
-CREATE INDEX IF NOT EXISTS idx_tg_channel ON tg_messages(channel, msg_id DESC);
 CREATE TABLE IF NOT EXISTS tg_channels (
     channel      TEXT PRIMARY KEY,
     newest_id    INTEGER,
@@ -151,9 +153,16 @@ class TgIndex:
             return
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        is_new_file = not self.path.exists() or self.path.stat().st_size == 0
         self.conn = sqlite3.connect(
             str(self.path), check_same_thread=False, timeout=self.busy_timeout_ms / 1000
         )
+        if is_new_file:
+            # 必须在 WAL 初始化写入第 1 页前开启增量回收，否则 SQLite 会静默忽略
+            try:
+                self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            except sqlite3.Error:
+                pass
         _apply_pragmas(
             self.conn,
             read_only=False,
@@ -496,7 +505,7 @@ class TgIndex:
         }
 
     def compact(self, *, batch: int = 20000, vacuum: bool = False) -> dict:
-        """清空无链接消息的正文（保留行作为翻页/统计的占位），可选 VACUUM 回收磁盘。"""
+        """清空无链接消息的正文（保留行作为翻页/统计的占位），清理冗余索引并可选 VACUUM 回收磁盘。"""
         last, cleared = 0, 0
         while True:
             row = self.conn.execute(
@@ -514,9 +523,37 @@ class TgIndex:
             cleared += max(0, cur.rowcount)
             self.conn.commit()
             last = row[0]
+        # PRIMARY KEY (channel, msg_id) 已完整覆盖 (channel, msg_id DESC) 倒序扫描与计数，
+        # 删除旧库残留的重复 idx_tg_channel 索引可释放整棵千万级 B-tree 空间。
+        dropped_redundant_index = False
+        try:
+            has_redundant = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_tg_channel'"
+            ).fetchone()
+            if has_redundant is not None:
+                self.conn.execute("DROP INDEX IF EXISTS idx_tg_channel")
+                self.conn.commit()
+                dropped_redundant_index = True
+        except sqlite3.Error:
+            pass
         if vacuum:
             self.conn.execute("VACUUM")
-        return {"cleared": cleared, "vacuumed": vacuum}
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        else:
+            try:
+                av = self.conn.execute("PRAGMA auto_vacuum").fetchone()
+                if av and int(av[0]) == 2:
+                    self.conn.execute("PRAGMA incremental_vacuum(4096)")
+            except sqlite3.Error:
+                pass
+        return {
+            "cleared": cleared,
+            "vacuumed": vacuum,
+            "dropped_redundant_index": dropped_redundant_index,
+        }
 
     def backfill_links(
         self,
@@ -833,14 +870,53 @@ class TgIndex:
             " ORDER BY 2 DESC"
         ).fetchall()
 
+    def recent_channel_rows(
+        self, channels: list[str] | None = None, *, per_channel: int = 25, max_channels: int = 20
+    ) -> list[list[dict]]:
+        """按高产出频道的 (channel, msg_id) 主键索引倒序取最新含链消息（复用当前连接，零全表扫描）。"""
+        targets = list(channels) if channels is not None else []
+        if not targets:
+            targets = [
+                str(ch)
+                for (ch,) in self.conn.execute(
+                    "SELECT DISTINCT channel FROM tg_messages LIMIT ?",
+                    (max(1, int(max_channels)),),
+                ).fetchall()
+            ]
+        out: list[list[dict]] = []
+        lim = max(1, int(per_channel))
+        for ch in targets:
+            rows: list[dict] = []
+            for channel, msg_id, posted_at, text, links_raw in self.conn.execute(
+                "SELECT channel, msg_id, posted_at, text, links FROM tg_messages"
+                " WHERE channel = ? AND links != '[]'"
+                " ORDER BY msg_id DESC LIMIT ?",
+                (ch, lim),
+            ).fetchall():
+                try:
+                    links = json.loads(links_raw) if links_raw else []
+                except ValueError:
+                    links = []
+                if links:
+                    rows.append({
+                        "channel": channel,
+                        "msg_id": msg_id,
+                        "posted_at": posted_at,
+                        "text": text,
+                        "links": links,
+                    })
+            if rows:
+                out.append(rows)
+        return out
+
     def close(self) -> None:
         self.conn.close()
 
 
-# ---- 只读连接池（复用 128MB 页缓存与 2GB mmap，按 (path, dev, ino) 隔离防测试串库）----
+# ---- 只读连接池（复用 16MB 页缓存与 2GB mmap，按 (path, dev, ino) 隔离防测试串库）----
 _RO_POOL_LOCK = threading.Lock()
 _RO_POOL: dict[tuple[str, int, int], list[TgIndex]] = {}
-_RO_POOL_MAX_PER_DB = 4
+_RO_POOL_MAX_PER_DB = 2
 _RO_POOL_MAX_DBS = 4
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 
@@ -21,7 +22,6 @@ from ..parsing.query import (
     season_number,
     split_headline_body,
     subject_terms,
-    term_present,
     term_present_norm,
 )
 from ..index.text import term_idf
@@ -85,7 +85,7 @@ _TERM_SEPARATORS = (
 )
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def _local_term_pattern(term: str) -> re.Pattern[str]:
     if re.search(r"[\u3400-\u9fff]", term):
         pattern = f"[{_TERM_SEPARATORS}]*".join(re.escape(ch) for ch in term)
@@ -112,6 +112,8 @@ def _subject_present_norm(
         return False
     if norm_term in MODIFIERS or not _PURE_CJK_TERM_RE.fullmatch(norm_term):
         return term_present_norm(norm_title, norm_term)
+    if norm_term[0] not in norm_title or norm_term[-1] not in norm_title:
+        return False
     for m in _local_term_pattern(norm_term).finditer(norm_title):
         end = m.end()
         if end >= len(norm_title):
@@ -147,9 +149,13 @@ def _title_has_season(title: str, target: int) -> bool:
     return False
 
 
+@lru_cache(maxsize=512)
+def _sequel_pattern(prev: str, digit: str) -> re.Pattern[str]:
+    return re.compile(_local_term_pattern(prev).pattern + r"[\s:：._-]*" + re.escape(digit) + r"(?!\d)")
+
+
 def _sequel_match(title: str, prev: str, digit: str) -> bool:
-    pat = _local_term_pattern(prev).pattern
-    return bool(re.search(pat + r"[\s:：._-]*" + re.escape(digit) + r"(?!\d)", title))
+    return bool(_sequel_pattern(prev, digit).search(title))
 
 
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff]")
@@ -166,33 +172,162 @@ _MEDIA_SYNONYMS: dict[str, tuple[str, ...]] = {
     "漫画": ("manga", "单行本", "日漫", "国漫", "韩漫"),
 }
 # 质量信号（仅当用户查询未显式要求时触发降权，确保原著/正片/本体稳居前排）
-_SPAM_DECOY_RE = re.compile(
-    r"(?:求资源|求问|求片|哪里看|有大佬有|广告招租|招代理|抽奖|扫码进群|加群领|点击领取)"
+_SPAM_DECOY_PAT = r"(?:求资源|求问|求片|哪里看|有大佬有|广告招租|招代理|抽奖|扫码进群|加群领|点击领取)"
+_TRAILER_CLIP_PAT = r"(?:预告片|先导片|定档预告|幕后花絮|几分钟看完|深度解说|速看解说|影视解说|混剪|鬼畜)"
+_FANFIC_CUE_PAT = r"(?:同人|穿书|入侵|我编造了|签到|无限流|综漫|诸天|开局|面壁者|系统流|重生之)"
+_MOD_LEAK_PAT = r"(?:涩涩mod|mod整合|汉化mod|模组|偷跑|修改器|金手指|存档)"
+_SPAM_DECOY_RE = re.compile(_SPAM_DECOY_PAT)
+_TRAILER_CLIP_RE = re.compile(_TRAILER_CLIP_PAT)
+_FANFIC_CUE_RE = re.compile(_FANFIC_CUE_PAT)
+_MOD_LEAK_RE = re.compile(_MOD_LEAK_PAT)
+# 单遍合并守卫：95%+ 正常标题不触发任何质量降权信号，单次扫描跳过 4 组独立正则。
+_ANY_QUALITY_CUE_RE = re.compile(
+    f"(?:{_SPAM_DECOY_PAT}|{_TRAILER_CLIP_PAT}|{_FANFIC_CUE_PAT}|{_MOD_LEAK_PAT})"
 )
-_TRAILER_CLIP_RE = re.compile(
-    r"(?:预告片|先导片|定档预告|幕后花絮|几分钟看完|深度解说|速看解说|影视解说|混剪|鬼畜)"
-)
-_FANFIC_CUE_RE = re.compile(
-    r"(?:同人|穿书|入侵|我编造了|签到|无限流|综漫|诸天|开局|面壁者|系统流|重生之)"
-)
-_MOD_LEAK_RE = re.compile(r"(?:涩涩mod|mod整合|汉化mod|模组|偷跑|修改器|金手指|存档)")
 _AUDIO_BOOK_RE = re.compile(r"(?:有声小说|有声书|广播剧|听书|喜马拉雅|演播|配音)")
-_EBOOK_SIGNAL_RE = re.compile(r"(?:电子书|epub|mobi|azw3|pdf|小说|原著|全本|txt)", re.I)
-_VIDEO_SIGNAL_RE = re.compile(r"(?:电视剧|剧集|连续剧|电影|影片|动画|番剧|4k|2160p|1080p|bluray|remux|mp4|mkv)", re.I)
-_SEASON_OR_EP_RE = re.compile(r"(?:第?\d+[-~到至]\d+季|全\d+季|全\d+集|第\d+季|s\d{1,2}e\d{1,3})", re.I)
+_EBOOK_SIGNAL_RE = re.compile(r"(?:电子书|epub|mobi|azw3|pdf|小说|原著|全本|txt)")
+_VIDEO_SIGNAL_RE = re.compile(r"(?:电视剧|剧集|连续剧|电影|影片|动画|番剧|4k|2160p|1080p|bluray|remux|mp4|mkv)")
+_SEASON_OR_EP_RE = re.compile(r"(?:第?\d+[-~到至]\d+季|全\d+季|全\d+集|第\d+季|s\d{1,2}e\d{1,3})")
 _HEAD_EXTRA_STRIP_RE = re.compile(
     r"(?:19\d\d|20[0-3]\d|\d{1,3}集全|全\d{1,3}集|更新至\d+|第\d+[季部册集]|s\d{1,2}(?:e\d{1,3})?|"
     r"4k|8k|2160p|1080p|720p|hdr10\+?|hdr|dv|sdr|remux|bluray|web-?dl|h\.?26[45]|hevc|aac|dts|truehd|"
-    r"杜比视界|杜比|全景声|蓝光|原盘|高码率?|内封|内嵌|外挂|中字|中文字幕|简繁|双语|国语|粤语|未删减|完整版|"
-    r"全集|全系列|完结|中文版|汉化版|免安装|解压即玩|完全版|终极版|绿色版|破解版|激活版|无损|母带|"
+    r"杜比视界|杜比|全景声|蓝光|原盘|高码率?|内封|内嵌|外挂|中文字幕|中字|简繁|双语|国语|粤语|未删减|完整版|"
+    r"全系列|全集|完结|中文版|汉化版|免安装|解压即玩|完全版|终极版|绿色版|破解版|激活版|无损|母带|"
     r"flac|wav|ape|mp3|mp4|mkv|epub|mobi|pdf|txt|zip|rar|7z|"
-    r"百度网盘|夸克网盘|阿里云盘|迅雷云盘|天翼云盘|移动云盘|光鸭云盘|蓝奏云|115网盘|123网盘|网盘|云盘|资源|分享|"
-    r"[\W_\d]+)",
-    re.I,
+    r"(?:百度|夸克|阿里|迅雷|天翼|移动|光鸭|115|123)?(?:网盘|云盘)|蓝奏云|资源|分享|"
+    r"[\W_\d]+)"
 )
+_TEXT_WANT_TERMS = frozenset({"小说", "电子书", "epub", "mobi", "azw3", "pdf", "txt"})
+_AUDIO_WANT_TERMS = frozenset({"有声", "有声小说", "广播剧", "听书", "音频", "无损", "专辑", "歌曲", "asmr", "音声"})
+_VIDEO_WANT_TERMS = frozenset({"电影", "电视剧", "剧集", "番剧", "动漫", "4k", "2160p", "1080p", "蓝光", "remux"})
 _ASCII_PHRASE_MAX_GAP = 32
 _SEASON_MAX_GAP = 65
 _ORDINAL_CLAUSE_RE = re.compile(r"^第?[一二两三四五六七八九十百零〇\d]+[部季集章卷篇话回]$")
+
+
+@dataclass(frozen=True, slots=True)
+class _TermSpec:
+    term: str
+    kind: int  # 0=year4, 1=sequel_digit, 2=season, 3=pure_cjk_subject, 4=generic
+    pattern: re.Pattern[str] | None
+    alt_pattern: re.Pattern[str] | None
+    flag: bool
+    season: int | None
+    allow_follow: frozenset[str]
+    synonyms: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _QueryPlan:
+    terms: tuple[str, ...]
+    required: tuple[str, ...]
+    allow_map: dict[str, frozenset[str]]
+    has_cjk_required: bool
+    is_ascii_multiword: bool
+    first_subj: str | None
+    term_specs: tuple[_TermSpec, ...]
+    wants_text: bool
+    wants_audio: bool
+    wants_video: bool
+    long_terms: tuple[str, ...]
+
+
+@lru_cache(maxsize=512)
+def _query_plan(kw: str) -> _QueryPlan:
+    """将单次查询的正则/允许后继字/季数/续集/媒体意图预编译成不可变计划，避免对 500 条标题重复构建。"""
+    info = query_info(kw)
+    terms = info.terms
+    required = info.required
+    allow_map = {t: _allow_follow_for(t, terms) for t in terms}
+    has_cjk_required = any(_CJK_CHAR_RE.search(t) for t in required)
+    is_ascii_multiword = (
+        len(required) >= 2
+        and all(t.isascii() and t.isalpha() and len(t) >= 2 for t in required)
+    )
+    first_subj = next(
+        (t for t in terms if t not in MODIFIERS and not t.isdigit() and season_number(t) is None),
+        None,
+    )
+    specs: list[_TermSpec] = []
+    for i, term in enumerate(terms):
+        syns = _MEDIA_SYNONYMS.get(term)
+        if term.isdigit() and len(term) == 4:
+            specs.append(_TermSpec(
+                term=term,
+                kind=0,
+                pattern=re.compile(r"(?<!\d)" + re.escape(term) + r"(?!\d)"),
+                alt_pattern=None,
+                flag=False,
+                season=None,
+                allow_follow=frozenset(),
+                synonyms=None,
+            ))
+        elif term.isdigit() and i > 0:
+            prev = terms[i - 1]
+            alt_pat: re.Pattern[str] | None = None
+            if prev in MODIFIERS:
+                for back in range(i - 2, -1, -1):
+                    if terms[back] not in MODIFIERS and not terms[back].isdigit():
+                        alt_pat = _sequel_pattern(terms[back], term)
+                        break
+            specs.append(_TermSpec(
+                term=term,
+                kind=1,
+                pattern=_sequel_pattern(prev, term),
+                alt_pattern=alt_pat,
+                flag=len(term) <= 2,
+                season=None,
+                allow_follow=frozenset(),
+                synonyms=None,
+            ))
+        else:
+            snum = season_number(term)
+            if snum is not None:
+                specs.append(_TermSpec(
+                    term=term,
+                    kind=2,
+                    pattern=None,
+                    alt_pattern=None,
+                    flag=False,
+                    season=snum,
+                    allow_follow=frozenset(),
+                    synonyms=None,
+                ))
+            elif term not in MODIFIERS and _PURE_CJK_TERM_RE.fullmatch(term):
+                specs.append(_TermSpec(
+                    term=term,
+                    kind=3,
+                    pattern=_local_term_pattern(term),
+                    alt_pattern=None,
+                    flag=False,
+                    season=None,
+                    allow_follow=allow_map[term],
+                    synonyms=syns,
+                ))
+            else:
+                specs.append(_TermSpec(
+                    term=term,
+                    kind=4,
+                    pattern=None,
+                    alt_pattern=None,
+                    flag=False,
+                    season=None,
+                    allow_follow=frozenset(),
+                    synonyms=syns,
+                ))
+    return _QueryPlan(
+        terms=terms,
+        required=required,
+        allow_map=allow_map,
+        has_cjk_required=has_cjk_required,
+        is_ascii_multiword=is_ascii_multiword,
+        first_subj=first_subj,
+        term_specs=tuple(specs),
+        wants_text=any(t in _TEXT_WANT_TERMS for t in terms),
+        wants_audio=any(t in _AUDIO_WANT_TERMS for t in terms),
+        wants_video=any(t in _VIDEO_WANT_TERMS for t in terms),
+        long_terms=tuple(t for t in terms if t and len(t) >= 2),
+    )
 
 
 def _strong_subtitle_match(
@@ -269,6 +404,32 @@ def _is_ascii_multiword_incoherent(text: str, required: tuple[str, ...]) -> bool
     return gap is not None and gap > _ASCII_PHRASE_MAX_GAP
 
 
+def _headline_hijack_state_plan(
+    headline: str, body: str, plan: _QueryPlan
+) -> str:
+    """使用预编译 _QueryPlan 的正文描述劫持判定（零重复 split_headline_body / allow_map 构建）。"""
+    required = plan.required
+    if not required or not body:
+        return "none"
+    ch = clean_headline(headline)
+    if not ch or ch in _GENERIC_PLACEHOLDER_TITLES or not has_informative_subject(ch):
+        return "none"
+    if plan.has_cjk_required and not _CJK_CHAR_RE.search(ch):
+        return "none"
+    allow_map = plan.allow_map
+    if all(_subject_present_norm(headline, t, allow_follow=allow_map[t]) for t in required):
+        return "none"
+    if _strong_subtitle_match(headline, required, plan.terms, allow_map=allow_map):
+        return "none"
+    if (
+        len(required) >= 2
+        and _subject_present_norm(headline, required[0], allow_follow=allow_map[required[0]])
+        and _COLLECTION_CUE_RE.search(headline)
+    ):
+        return "collection"
+    return "hijack"
+
+
 def _headline_hijack_state(norm_title: str, required: tuple[str, ...], terms: tuple[str, ...]) -> str:
     """判断资源是不是「正文描述劫持」：
 
@@ -301,6 +462,82 @@ def _headline_hijack_state(norm_title: str, required: tuple[str, ...], terms: tu
     ):
         return "collection"
     return "hijack"
+
+
+def _term_match_detail_plan(
+    title: str, plan: _QueryPlan, *, primary_region: str | None = None
+) -> tuple[int, bool]:
+    """预编译 _QueryPlan 版本的查询词命中统计（零重复正则编译 / 季数解析 / allow_map 分配）。"""
+    matched = 0
+    missing_sequel_or_season = False
+    region = primary_region if primary_region is not None else title
+    same_region = region == title
+    for spec in plan.term_specs:
+        kind = spec.kind
+        if kind == 0:  # 4 位年份/版本号
+            if spec.term in title and spec.pattern.search(title):
+                matched += 1
+        elif kind == 1:  # 续集数字
+            hit = bool(spec.pattern.search(region)) or (not same_region and bool(spec.pattern.search(title)))
+            if not hit and spec.alt_pattern is not None:
+                hit = bool(spec.alt_pattern.search(region)) or (
+                    not same_region and bool(spec.alt_pattern.search(title))
+                )
+            if hit:
+                matched += 1
+            elif spec.flag:
+                missing_sequel_or_season = True
+        elif kind == 2:  # 季数词
+            snum = spec.season
+            term = spec.term
+            season_ok = _title_has_season(region, snum) or term_present_norm(region, term)
+            if not season_ok and not same_region:
+                if _title_has_season(title, snum) or term_present_norm(title, term):
+                    first_subj = plan.first_subj
+                    if first_subj is None:
+                        season_ok = True
+                    else:
+                        s_spans = _term_spans(title, first_subj)
+                        season_ok = any(
+                            min(abs(m.start() - se[1]), abs(se[0] - m.end())) <= _SEASON_MAX_GAP
+                            for m in _TITLE_SEASON_RE.finditer(title)
+                            if (
+                                (int(m.group(1)) == snum if m.group(1) is not None else season_number(m.group(0)) == snum)
+                            )
+                            for se in s_spans
+                        )
+            if season_ok:
+                matched += 1
+            else:
+                missing_sequel_or_season = True
+        elif kind == 3:  # 纯中文主题词
+            hit = False
+            term = spec.term
+            if term[0] in title and term[-1] in title:
+                allow_follow = spec.allow_follow
+                n_title = len(title)
+                for m in spec.pattern.finditer(title):
+                    end = m.end()
+                    if end >= n_title:
+                        hit = True
+                        break
+                    nxt = title[end]
+                    if nxt not in _CJK_FALSE_COMPOUND_SUFFIX or nxt in allow_follow:
+                        hit = True
+                        break
+                    if nxt == "仪" and title[end : end + 2] == "仪式":
+                        hit = True
+                        break
+            if hit:
+                matched += 1
+            elif spec.synonyms is not None and any(term_present_norm(title, s) for s in spec.synonyms):
+                matched += 1
+        else:
+            if term_present_norm(title, spec.term):
+                matched += 1
+            elif spec.synonyms is not None and any(term_present_norm(title, s) for s in spec.synonyms):
+                matched += 1
+    return matched, missing_sequel_or_season
 
 
 def _term_match_detail(title: str, terms: list[str], *, primary_region: str | None = None) -> tuple[int, bool]:
@@ -375,17 +612,21 @@ def _matched_terms(title: str, terms: list[str]) -> int:
     return _term_match_detail(title, terms)[0]
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=8192)
 def _title_relevance(title: str, kw: str) -> float:
-    info = query_info(kw)
-    terms = info.terms
+    plan = _query_plan(kw)
+    terms = plan.terms
     if not terms:
         return 1.0
     if not title:
         return 0.3
 
+    required = plan.required
+    allow_map = plan.allow_map
+    headline, body = split_headline_body(title)
+
     # 1. 描述正文劫持检查：主标题是另一部作品，仅在描述里顺带提及查询词 -> 直接压低到 <0.35
-    hijack = _headline_hijack_state(title, info.required, terms)
+    hijack = _headline_hijack_state_plan(headline, body, plan) if body else "none"
     if hijack == "hijack":
         return 0.28
 
@@ -398,10 +639,10 @@ def _title_relevance(title: str, kw: str) -> float:
             it for it in items
             if (
                 (
-                    all(_subject_present_norm(it, t, allow_follow=_allow_follow_for(t, terms)) for t in info.required)
-                    or _strong_subtitle_match(it, info.required, terms)
+                    all(_subject_present_norm(it, t, allow_follow=allow_map[t]) for t in required)
+                    or _strong_subtitle_match(it, required, terms, allow_map=allow_map)
                 )
-                if info.required
+                if required
                 else any(term_present_norm(it, t) for t in terms)
             )
         ]
@@ -409,29 +650,27 @@ def _title_relevance(title: str, kw: str) -> float:
             return 0.22
         is_catalog_dump = True
         # 选命中词数最多的那一条子项作为核心评估区间，防跨项拼凑季数/版本号
-        active_region = max(matched_items, key=lambda it: _term_match_detail(it, list(terms))[0])
+        active_region = max(matched_items, key=lambda it: _term_match_detail_plan(it, plan)[0])
 
     # 3. 英文多词短语紧凑度检查（防 Pink Floyd 曲目表误中 "machine learning"）
-    headline, _body = split_headline_body(title)
-    eval_text = active_region if is_catalog_dump else (headline if hijack == "none" and not _body else title)
-    if _is_ascii_multiword_incoherent(active_region if is_catalog_dump else title, info.required):
-        return 0.25
+    eval_text = active_region if is_catalog_dump else (headline if hijack == "none" and not body else title)
+    if plan.is_ascii_multiword:
+        gap = _min_terms_gap(active_region if is_catalog_dump else title, required)
+        if gap is not None and gap > _ASCII_PHRASE_MAX_GAP:
+            return 0.25
 
-    matched, missing_sequel_or_season = _term_match_detail(
+    matched, missing_sequel_or_season = _term_match_detail_plan(
         active_region if is_catalog_dump else title,
-        list(terms),
+        plan,
         primary_region=active_region if is_catalog_dump else headline,
     )
     subject_present = (
-        all(
-            _subject_present_norm(eval_text, t, allow_follow=_allow_follow_for(t, terms))
-            for t in info.required
-        )
-        if info.required
+        all(_subject_present_norm(eval_text, t, allow_follow=allow_map[t]) for t in required)
+        if required
         else bool(matched)
     )
     if not subject_present:
-        if info.required and _strong_subtitle_match(eval_text, info.required, terms):
+        if required and _strong_subtitle_match(eval_text, required, terms, allow_map=allow_map):
             return min(0.84, round(0.45 + 0.35 * matched / len(terms), 4))
         return round(0.15 + 0.25 * matched / len(terms), 4) if matched else 0.1
 
@@ -497,36 +736,47 @@ def confidently_irrelevant(res: Resource, kw: str) -> bool:
     无标题与合法主查询跨语言标题仍保守保留；通用标题不能推翻另一来源的具体标题证据。
     数学等价优化：对于任意非空 required，`_title_relevance(t, q) >= 0.45` 充要等价于
     同时通过主题词匹配、非正文劫持、编号合集同项共现、纯英文短语紧凑度全部四项检查，
-    直接复用 `_title_relevance` 缓存即可消除重复正则与分词扫描。
+    且命中非空 required 的标题必然满足 has_informative_subject(t)=True，先查已缓存的
+    `_title_relevance` 即可免去 75%+ 标题的 has_informative_subject 分词开销。
     """
+    queries = _queries(res, kw)
+    for q in queries:
+        if not _query_plan(q).required:
+            return False
     raw_titles = _titles(res)
     if len(raw_titles) == 1:
         nt0 = matching_text(raw_titles[0])
-        titles: tuple[str, ...] = (nt0,)
-    else:
-        titles = tuple(dict.fromkeys(matching_text(t) for t in raw_titles))
+        if not nt0 or nt0 in _GENERIC_PLACEHOLDER_TITLES:
+            return False
+        for q in queries:
+            if _title_relevance(nt0, q) >= 0.45:
+                return False
+        if not has_informative_subject(nt0):
+            return False
+        if res.from_primary and _query_plan(kw).has_cjk_required and not _CJK_CHAR_RE.search(nt0):
+            return False
+        return True
+
+    titles = tuple(dict.fromkeys(matching_text(t) for t in raw_titles))
     informative = [
         t for t in titles
         if t and t not in _GENERIC_PLACEHOLDER_TITLES and has_informative_subject(t)
     ]
     if not informative:
         return False
-    queries = _queries(res, kw)
     for q in queries:
-        if not query_info(q).required:
-            return False
         for t in informative:
             if _title_relevance(t, q) >= 0.45:
                 return False
     # 跨语言豁免：仅对主查询召回（from_primary=True）的纯英文译名标题保留
     # （如 "Dune Part Two 2024" 对应 "沙丘 2"）；放宽补搜丢词召回的纯英文无关结果不予豁免。
-    if res.from_primary and any(_CJK_CHAR_RE.search(t) for t in query_info(kw).required):
+    if res.from_primary and _query_plan(kw).has_cjk_required:
         if all(not _CJK_CHAR_RE.search(t) for t in informative):
             return False
     return True
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=4096)
 def _quality_multiplier(norm_title: str, q_norm: str) -> float:
     """内容精准度乘子：区分原著/正片/本体 vs 番外/同人/Mod/预告/合集大杂烩/媒体冲突。
 
@@ -542,55 +792,49 @@ def _quality_multiplier(norm_title: str, q_norm: str) -> float:
     if catalog_items(norm_title):
         mult *= 0.65
 
-    # 2. 求资源/广告/抽奖等伪资源帖
-    m_spam = _SPAM_DECOY_RE.search(ch)
-    if m_spam and m_spam.group(0) not in q_norm:
-        mult *= 0.25
+    # 2-5. 单遍合并守卫：仅当标题命中至少一个降权词才分项复核，95%+ 正常标题一次跳过
+    if _ANY_QUALITY_CUE_RE.search(ch):
+        m_spam = _SPAM_DECOY_RE.search(ch)
+        if m_spam and m_spam.group(0) not in q_norm:
+            mult *= 0.25
+        m_clip = _TRAILER_CLIP_RE.search(ch)
+        if m_clip and m_clip.group(0) not in q_norm:
+            mult *= 0.35
+        m_fic = _FANFIC_CUE_RE.search(ch)
+        if m_fic and m_fic.group(0) not in q_norm:
+            mult *= 0.45
+        m_mod = _MOD_LEAK_RE.search(ch)
+        if m_mod and m_mod.group(0) not in q_norm:
+            mult *= 0.62
 
-    # 3. 预告片/花絮/解说剪辑（用户没搜解说/预告时）
-    m_clip = _TRAILER_CLIP_RE.search(ch)
-    if m_clip and m_clip.group(0) not in q_norm:
-        mult *= 0.35
-
-    # 4. 同人/衍生网文（用户搜《三体 小说》时，把「三体入侵：我编造了聊斋」压到原著之后）
-    m_fic = _FANFIC_CUE_RE.search(ch)
-    if m_fic and m_fic.group(0) not in q_norm:
-        mult *= 0.45
-
-    # 5. Mod/偷跑/修改器/存档（用户没搜 mod/偷跑/金手指 时，正式游戏本体排最前）
-    m_mod = _MOD_LEAK_RE.search(ch)
-    if m_mod and m_mod.group(0) not in q_norm:
-        mult *= 0.62
-
-    # 6. 媒体意图冲突对齐
-    q_terms = query_info(q_norm).terms
-    wants_text = any(t in ("小说", "电子书", "epub", "mobi", "azw3", "pdf", "txt") for t in q_terms)
-    wants_audio = any(t in ("有声", "有声小说", "广播剧", "听书", "音频", "无损", "专辑", "歌曲", "asmr", "音声") for t in q_terms)
-    wants_video = any(t in ("电影", "电视剧", "剧集", "番剧", "动漫", "4k", "2160p", "1080p", "蓝光", "remux") for t in q_terms)
-
-    if wants_text and not wants_audio and _AUDIO_BOOK_RE.search(ch):
-        mult *= 0.72
-    if wants_text and not wants_video and not _EBOOK_SIGNAL_RE.search(ch):
-        if _VIDEO_SIGNAL_RE.search(norm_title[:160]) or _SEASON_OR_EP_RE.search(ch):
-            mult *= 0.55
-    if wants_video and not wants_text and _EBOOK_SIGNAL_RE.search(ch) and not _VIDEO_SIGNAL_RE.search(ch):
+    # 6. 媒体意图冲突对齐（复用预编译 _QueryPlan，免每条标题重算）
+    plan = _query_plan(q_norm)
+    if plan.wants_text:
+        if not plan.wants_audio and _AUDIO_BOOK_RE.search(ch):
+            mult *= 0.72
+        if not plan.wants_video and not _EBOOK_SIGNAL_RE.search(ch):
+            if _VIDEO_SIGNAL_RE.search(norm_title[:160]) or _SEASON_OR_EP_RE.search(ch):
+                mult *= 0.55
+    elif plan.wants_video and _EBOOK_SIGNAL_RE.search(ch) and not _VIDEO_SIGNAL_RE.search(ch):
         mult *= 0.55
 
     # 7. 主标题聚焦度与剥离模板前缀后的起始对齐
+    q_terms = plan.terms
     if q_terms and not norm_title.startswith(q_terms[0]) and ch.startswith(q_terms[0]):
         mult *= 1.04
-    residual = ch
-    for t in q_terms:
-        if t and len(t) >= 2:
-            residual = residual.replace(t, " ")
-    residual = _HEAD_EXTRA_STRIP_RE.sub("", residual)
-    extra_len = len(residual)
-    if extra_len > 16:
-        mult *= 0.84
-    elif extra_len > 8:
-        mult *= 0.92
-    elif extra_len > 3:
-        mult *= 0.97
+    if len(ch) > 3:
+        residual = ch
+        for t in plan.long_terms:
+            if t in residual:
+                residual = residual.replace(t, " ")
+        if len(residual) > 3:
+            extra_len = len(_HEAD_EXTRA_STRIP_RE.sub("", residual))
+            if extra_len > 16:
+                mult *= 0.84
+            elif extra_len > 8:
+                mult *= 0.92
+            elif extra_len > 3:
+                mult *= 0.97
 
     return mult
 
@@ -769,32 +1013,30 @@ _WORK_LEAD_LIST = re.compile(r"^\d{1,3}[.、)）]\s*")
 _WORK_LEAD_HASH = re.compile(r"^(?:#[^\s#【】\[\]()（）]+(?:\s+|$))+")
 _WORK_LEAD_BRACKET = re.compile(r"^(?:【([^】]{1,16})】|\[([^\]]{1,16})\])\s*")
 _WORK_KEEP_TAG = re.compile(
-    r"(?:4k|8k|2160p|1080p|720p|remux|hdr|sdr|更新至|第\d+集|全\d+集|s\d{1,2}e\d+)",
-    re.I,
+    r"(?:4k|8k|2160p|1080p|720p|remux|hdr|sdr|更新至|第\d+集|全\d+集|s\d{1,2}e\d+)"
 )
 _WORK_LEAD_PROMO = re.compile(
     r"^(?:强烈推荐|热播推荐|每日推荐|精品推荐|精选推荐|热门资源|最新分享|重磅推荐|力荐|推荐|置顶|分享|搬运|转存)"
     r"(?=[\s:：!！\U00010000-\U0010ffff\u2600-\u27bf【\[])"
 )
+_WORK_PROMO_FIRST = frozenset("强热每精最重力推置分搬转")
 _WORK_LEAD_LABEL = re.compile(
     r"^(?:资源名称|资源名|名称简介|电影名|影片名|作品名|专辑名|文件名|名称|片名|剧名|书名|资源|标题)\s*[:：]\s*"
 )
-_WORK_TRAIL_AT = re.compile(r"(?:\s+@[a-z0-9_]{3,})+\s*$", re.I)
+_WORK_TRAIL_AT = re.compile(r"(?:\s+@[a-z0-9_]{3,})+\s*$")
 _WORK_TRAIL_PROMO = re.compile(
     r"(?:[\s\-—|/｜•·,，。()（）【】\[\]]*"
     r"(?:手机转存防失联|转存防失联|失效不补|防失联|欢迎关注[^\s]*|关注频道[^\s]*|更多资源[^\s]*|"
     r"(?:百度|夸克|阿里|迅雷|天翼|移动|115|123|uc)?(?:网盘|云盘)(?:资源)?(?:分享|转存|下载|链接|地址|合集|搬运|整理|首发)?|"
-    r"(?:网盘|云盘)?(?:资源)?(?:分享|转存|搬运|整理|首发))(?=\s|$))+$",
-    re.I,
+    r"(?:网盘|云盘)?(?:资源)?(?:分享|转存|搬运|整理|首发))(?=\s|$))+$"
 )
-_WORK_2160P_RE = re.compile(r"(?<![a-z0-9])2160p(?![a-z0-9])", re.I)
+_WORK_TRAIL_LAST_CHARS = frozenset("联补盘源享存载接址集运理发")
+_WORK_2160P_RE = re.compile(r"(?<![a-z0-9])2160p(?![a-z0-9])")
 _WORK_SEASON_RE = re.compile(
-    r"(?:第([一二两三四五六七八九十百零〇\d]+)季|(?<![a-z0-9])s0?(\d{1,2})(?![a-z0-9]))",
-    re.I,
+    r"(?:第([一二两三四五六七八九十百零〇\d]+)季|(?<![a-z0-9])s0?(\d{1,2})(?![a-z0-9]))"
 )
 
 
-@lru_cache(maxsize=32768)
 def _normalize_work_title(raw: str) -> str:
     text = matching_text(raw).strip()
     if not text:
@@ -802,32 +1044,60 @@ def _normalize_work_title(raw: str) -> str:
     # 剥离 TG 转发常见前缀（标签 / #话题 / 推荐语 / 名称： / 列表编号 / emoji）
     for _ in range(8):
         prev = text
-        text = _WORK_LEAD_DECOR.sub("", text)
-        if text.startswith("#"):
+        c0 = text[0]
+        if not ((c0.isascii() and c0.isalnum()) or "\u3400" <= c0 <= "\u9fff"):
+            text = _WORK_LEAD_DECOR.sub("", text)
+            if not text:
+                break
+            c0 = text[0]
+        if c0 == "#":
             text = _WORK_LEAD_HASH.sub("", text)
-        if text.startswith(("【", "[")):
+            if not text:
+                break
+            c0 = text[0]
+        if c0 in ("【", "["):
             bm = _WORK_LEAD_BRACKET.match(text)
             if bm:
                 inner = (bm.group(1) or bm.group(2) or "").strip()
                 rest = text[bm.end():]
                 if len(rest.strip()) >= 4 and not _WORK_KEEP_TAG.search(inner):
                     text = rest
-        text = _WORK_LEAD_PROMO.sub("", text)
-        text = _WORK_LEAD_DECOR.sub("", text)
-        if ":" in text[:12] or "：" in text[:12]:
+                    if not text:
+                        break
+                    c0 = text[0]
+        if c0 in _WORK_PROMO_FIRST:
+            text = _WORK_LEAD_PROMO.sub("", text)
+            if not text:
+                break
+            c0 = text[0]
+        if not ((c0.isascii() and c0.isalnum()) or "\u3400" <= c0 <= "\u9fff"):
+            text = _WORK_LEAD_DECOR.sub("", text)
+            if not text:
+                break
+            c0 = text[0]
+        head12 = text[:12]
+        if ":" in head12 or "：" in head12:
             text = _WORK_LEAD_LABEL.sub("", text)
-        if text and text[0].isdigit():
+            if not text:
+                break
+            c0 = text[0]
+        if c0.isdigit():
             lm = _WORK_LEAD_LIST.match(text)
             if lm and len(text[lm.end():].strip()) >= 4:
                 text = text[lm.end():]
         text = text.strip()
-        if text == prev:
+        if not text or text == prev:
             break
 
     # 剥离尾部频道署名与网盘分享宣传语（保留主干 >=4 字符时才剥）
     stripped = _WORK_TRAIL_AT.sub("", text).strip() if "@" in text else text
-    stripped = _WORK_TRAIL_PROMO.sub("", stripped).strip()
-    if len(_WORK_NOISE.sub("", stripped)) >= 4:
+    if stripped and (
+        stripped[-1] in _WORK_TRAIL_LAST_CHARS
+        or "关注" in stripped
+        or "更多资源" in stripped
+    ):
+        stripped = _WORK_TRAIL_PROMO.sub("", stripped).strip()
+    if stripped != text and len(_WORK_NOISE.sub("", stripped)) >= 4:
         text = stripped
 
     # 等价清晰度与季数归一（保留集数/1080p/remux 等版本区分）
@@ -843,7 +1113,7 @@ def _normalize_work_title(raw: str) -> str:
     return text
 
 
-@lru_cache(maxsize=32768)
+@lru_cache(maxsize=4096)
 def _work_key_for_title(title: str) -> str | None:
     if not title:
         return None
@@ -876,7 +1146,6 @@ def sort_resources(resources: list[Resource], *, alive_first: bool = True,
     prio = {p: i for i, p in enumerate(pan_priority())}
     default_prio = len(prio)
     confirmed_dead = {Status.DEAD, Status.NOT_FOUND}
-    alive_set = {Status.ALIVE}
     partial = {Status.NEED_PWD, Status.WRONG_PWD}
 
     def sort_key(res: Resource):

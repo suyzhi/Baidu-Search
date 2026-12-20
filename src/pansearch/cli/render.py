@@ -8,28 +8,30 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
-from ..core.models import PanType, Resource, Status
-from ..parsing.extract import excerpt
+if TYPE_CHECKING:
+    from ..core.models import PanType, Resource
 
 console = Console()
 # 提示 / 进度 / 汇总走 stderr 的场景（verify --alive-only / --json -：stdout 只留纯净输出，方便管道）
 err_console = Console(stderr=True)
 
+# Status 是 str Enum，字符串键与 Status 枚举值哈希和相等性完全等价，免去启动时导入 pydantic
 STATUS_STYLE = {
-    Status.ALIVE: "bold green",
-    Status.NEED_PWD: "green",
-    Status.WRONG_PWD: "yellow",
-    Status.UNKNOWN: "yellow",
-    Status.UNCHECKED: "dim",
-    Status.UNSUPPORTED: "dim",
-    Status.DEAD: "red",
-    Status.NOT_FOUND: "red",
+    "alive": "bold green",
+    "need_pwd": "green",
+    "wrong_pwd": "yellow",
+    "unknown": "yellow",
+    "unchecked": "dim",
+    "unsupported": "dim",
+    "dead": "red",
+    "not_found": "red",
 }
 
 TYPE_ALIASES = {
@@ -73,6 +75,8 @@ CSV_FIELDS: tuple[str, ...] = (
 def parse_types(value: str | None) -> list[PanType] | None:
     if not value:
         return None
+    from ..core.models import PanType
+
     out: list[PanType] = []
     for part in value.replace("，", ",").split(","):
         token = part.strip().lower()
@@ -131,6 +135,8 @@ def copy_to_clipboard(text: str) -> tuple[bool, str]:
 
 def render_resources(resources: list[Resource], outcome, *, show_origins: bool) -> None:
     """列表式输出：一行状态、一行标题、一行链接、一行提取码，方便直接复制。"""
+    from ..parsing.extract import excerpt
+
     for i, res in enumerate(resources, 1):
         style = STATUS_STYLE.get(res.status, "")
         status_text = escape(res.status_label)

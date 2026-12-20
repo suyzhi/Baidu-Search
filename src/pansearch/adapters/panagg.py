@@ -119,7 +119,7 @@ def _build_hit(
         pwd = _clean_pwd(raw_pwd, url, pan_type)
     except Exception:
         return None
-    return RawHit(
+    return RawHit.fast_construct(
         source=source,
         kind=kind,
         url=url,

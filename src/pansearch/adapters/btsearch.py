@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from functools import lru_cache
 import html as html_mod
 import json
 import re
@@ -40,6 +41,16 @@ from ..core.http import DEFAULT_UA, RateLimiter
 from .base import Adapter, publish_hits, register
 
 UA = DEFAULT_UA
+
+
+@lru_cache(maxsize=64)
+def _compile_detail_re(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern)
+    except re.error:
+        return None
+
+
 _ZERO_BTIH = "0" * 40
 _BTIH_HEX_RE = re.compile(r"^[A-Fa-f0-9]{40}$|^[A-Za-z2-7]{32}$")
 _CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
@@ -565,9 +576,8 @@ class BtSearchAdapter(Adapter):
 
     @staticmethod
     def _detail_pages(html: str, pattern: str) -> list[str]:
-        try:
-            rx = re.compile(pattern)
-        except re.error:
+        rx = _compile_detail_re(pattern)
+        if rx is None:
             return []
         out: list[str] = []
         for m in rx.finditer(html):
@@ -740,7 +750,7 @@ class BtSearchAdapter(Adapter):
                 if not _is_junk_bt_title(eff_title, kw, raw_size=raw_size, allow_adult=allow_adult):
                     seen_hashes.add(btih)
                     out.append(
-                        RawHit(
+                        RawHit.fast_construct(
                             source=f"bt:{name}",
                             kind=self.kind,
                             url=magnet,
@@ -831,7 +841,7 @@ class BtSearchAdapter(Adapter):
             date_raw = (item.get(date_key) if date_key else None) or item.get("imported") or item.get("added") or item.get("created_unix")
             shared_at = _parse_bt_time(date_raw)
             out.append(
-                RawHit(
+                RawHit.fast_construct(
                     source=f"bt:{name}",
                     kind=self.kind,
                     url=magnet,
@@ -880,7 +890,7 @@ class BtSearchAdapter(Adapter):
                     continue
                 seen.add(btih)
                 out.append(
-                    RawHit(
+                    RawHit.fast_construct(
                         source=f"bt:{name}",
                         kind=self.kind,
                         url=magnet,
@@ -942,7 +952,7 @@ class BtSearchAdapter(Adapter):
                 size_str = str(tor.get("size") or "").strip() or _format_bt_size(tor.get("size_bytes"))
                 shared_at = _parse_bt_time(tor.get("date_uploaded") or tor.get("date_uploaded_unix"))
                 out.append(
-                    RawHit(
+                    RawHit.fast_construct(
                         source=f"bt:{name}",
                         kind=self.kind,
                         url=magnet,

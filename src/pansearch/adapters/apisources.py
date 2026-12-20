@@ -19,12 +19,13 @@ import json
 import re
 import time
 import urllib.parse
+from functools import lru_cache
 from typing import Any
 
 import httpx
 
 from ..core.http import DEFAULT_UA
-from ..core.config import CONFIG_DIR, cfg_float, cfg_int, config_dir
+from ..core.config import CONFIG_DIR, cfg_float, cfg_int, config_dir, yaml_load
 from ..core.models import RawHit
 from ..parsing.extract import parse_time
 from ..parsing.routing import classify
@@ -33,19 +34,52 @@ from .base import Adapter, publish_hits, register
 UA = DEFAULT_UA
 _INITIAL_CONFIG_DIR = CONFIG_DIR
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_.$]+)\}")
-_TAG_RE = re.compile(r"<{tag}[^>]*>(.*?)</{tag}>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+@lru_cache(maxsize=64)
+def _compile_html_link_re(pattern: str) -> re.Pattern[str] | None:
+    try:
+        return re.compile(pattern, re.I | re.S)
+    except re.error:
+        return None
+
+
+@lru_cache(maxsize=64)
+def _xml_tag_re(tag: str) -> re.Pattern[str]:
+    esc = re.escape(tag)
+    return re.compile(rf"<{esc}\b[^>]*>(.*?)</{esc}>", re.I | re.S)
+
+
+_APIS_CACHE: dict[str, tuple[int, int, tuple[dict, ...]]] = {}
+
+
+def _clone_api_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _clone_api_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_api_value(v) for v in val]
+    return val
 
 
 def load_apis() -> list[dict]:
-    """读取 config/apis.yaml 中启用的公开 API 定义。"""
-    import yaml
-
+    """读取 config/apis.yaml 中启用的公开 API 定义（按 mtime+size 缓存，免重复 YAML 解析）。"""
     base = CONFIG_DIR if CONFIG_DIR != _INITIAL_CONFIG_DIR else config_dir()
     path = base / "apis.yaml"
-    if not path.exists():
+    try:
+        st = path.stat()
+    except OSError:
         return []
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return [a for a in (data.get("apis") or []) if a.get("enabled", True)]
+    key = str(path.resolve())
+    cached = _APIS_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return [_clone_api_value(a) for a in cached[2]]
+    data = yaml_load(path.read_text(encoding="utf-8")) or {}
+    apis = tuple(a for a in (data.get("apis") or []) if a.get("enabled", True))
+    if len(_APIS_CACHE) > 8:
+        _APIS_CACHE.clear()
+    _APIS_CACHE[key] = (st.st_mtime_ns, st.st_size, apis)
+    return [_clone_api_value(a) for a in apis]
 
 
 # 向后兼容别名（供历史调用方平滑迁移到公开的 load_apis）
@@ -90,12 +124,11 @@ def _html_items(text: str, cfg: dict) -> list[tuple[str, str]]:
     pattern = str(cfg.get("link_re") or "")
     if not pattern:
         return []
+    rx = _compile_html_link_re(pattern)
+    if rx is None:
+        return []
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
-    try:
-        rx = re.compile(pattern, re.I | re.S)
-    except re.error:
-        return []
     for m in rx.finditer(text):
         groups = [g for g in m.groups() if g is not None]
         href = groups[0] if groups else m.group(0)
@@ -104,7 +137,7 @@ def _html_items(text: str, cfg: dict) -> list[tuple[str, str]]:
         if link in seen:
             continue
         raw_title = groups[1] if len(groups) >= 2 else m.group(0)
-        title = re.sub(r"<[^>]+>", " ", raw_title)
+        title = _HTML_TAG_RE.sub(" ", raw_title)
         title = html_mod.unescape(" ".join(title.split()))[:300]
         if len(groups) >= 2 and not title:
             continue
@@ -142,15 +175,16 @@ def _xml_items(text: str, tag: str) -> list[str]:
     """抽出所有 <tag>...</tag> 块的内容（arxiv 的 feed 用这个）。"""
     if not tag:
         return []
-    pattern = rf"<{re.escape(tag)}\b[^>]*>(.*?)</{re.escape(tag)}>"
-    return [m.group(1) for m in re.finditer(pattern, text, re.I | re.S)]
+    return [m.group(1) for m in _xml_tag_re(tag).finditer(text)]
 
 
 def _xml_field(block: str, tag: str) -> str | None:
-    m = re.search(rf"<{re.escape(tag)}\b[^>]*>(.*?)</{re.escape(tag)}>", block, re.I | re.S)
+    if not tag:
+        return None
+    m = _xml_tag_re(tag).search(block)
     if not m:
         return None
-    return html_mod.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip() or None
+    return html_mod.unescape(_HTML_TAG_RE.sub("", m.group(1))).strip() or None
 
 
 def parse_items(text: str, cfg: dict) -> list[Any]:
@@ -159,7 +193,6 @@ def parse_items(text: str, cfg: dict) -> list[Any]:
     items_path = str(cfg.get("items") or "")
     if fmt == "xml":
         return _xml_items(text, items_path)
-    import json
 
     try:
         data = json.loads(text, strict=False)
@@ -354,8 +387,8 @@ class ApiSourcesAdapter(Adapter):
             for link, title in _html_items(resp.text, api)[:max_items]:
                 if not link.startswith(("http://", "https://")):
                     continue
-                hits.append(RawHit(source=base_source, kind="api", url=link,
-                                   title=title or None, origin=used_url))
+                hits.append(RawHit.fast_construct(source=base_source, kind="api", url=link,
+                                                  title=title or None, origin=used_url))
             return publish_hits(hits)
 
         for item in parse_items(resp.text, api)[:max_items]:
@@ -369,7 +402,7 @@ class ApiSourcesAdapter(Adapter):
             if date_field and not isinstance(item, str):
                 shared_at = parse_time(dig(item, str(date_field)))
             hits.append(
-                RawHit(
+                RawHit.fast_construct(
                     source=source,
                     kind="api",
                     url=link,

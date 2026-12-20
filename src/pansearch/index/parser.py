@@ -13,11 +13,12 @@ from pathlib import Path
 
 from ..core.config import CONFIG_DIR, config_dir
 from ..core.models import RawHit
-from ..parsing.extract import excerpt, extract_from_text, html_to_text
+from ..parsing.extract import excerpt, extract_from_text, html_to_text, map_norm_offset
 from ..parsing.normalize import BARE_PAN_RE, ED2K_RE, MAGNET_RE, URL_RE, detect_pan_type, pwd_from_url
 from ..parsing.query import (
     matching_text,
     normalize_text,
+    normalize_text_uncached,
     query_info,
     query_terms,
     subject_terms,
@@ -70,17 +71,31 @@ _FILLER_CJK_CHARS = frozenset(
     "蓝奏城通磁力分享打开主链备镜像通道路档丢"
 )
 _EMBEDDED_LINK_RE = re.compile(
-    r"(?:https?://\S+|magnet:\?\S+|ed2k://\S+)"
+    r"(?:https?://\S+|magnet:\?\S+|ed2k://\S+)",
+    re.I,
 )
+_URL_SPAN_RE = re.compile(URL_RE.pattern, re.I)
 _TRAIL_EMPTY_LABEL_ONE_RE = re.compile(
     r"[\s✅🔗📌👉👇]*(?:链接|地址|百度网盘|夸克网盘|阿里云盘|迅雷云盘|天翼云盘|移动云盘|光鸭云盘|115网盘|123网盘|夸克|百度|阿里|迅雷|天翼)\s*[:：]?$"
 )
 _TRAIL_LABEL_LAST_CHARS = frozenset(":：接址盘克度里雷翼")
 
 
+def _has_embedded_link(text: str) -> bool:
+    if "://" not in text and ":?" not in text:
+        return False
+    low = text.lower()
+    return "http://" in low or "https://" in low or "magnet:?" in low or "ed2k://" in low
+
+
 def _strip_embedded_urls(text: str, *, already_flat: bool = False) -> str:
     """清理标题里残留的裸链接和末尾空网盘标签，防止原帖多链接直接漏进展示标题（O(1) 尾切片线性无回溯）。"""
-    if "http" in text or "magnet:" in text:
+    if not text:
+        return ""
+    has_link = _has_embedded_link(text)
+    if not has_link and already_flat and text[-1] not in _TRAIL_LABEL_LAST_CHARS:
+        return text
+    if has_link:
         text = _EMBEDDED_LINK_RE.sub(" ", text)
         already_flat = False
     if not already_flat:
@@ -101,13 +116,30 @@ def _find_url_pos(text: str, url: str) -> int:
     pos = text.find(url)
     if pos >= 0:
         return pos
-    if url.startswith(("https://", "http://")):
-        bare = url.split("://", 1)[1]
-        pos = text.find(bare)
+    low_url = url.lower()
+    low_text = text.lower()
+    if len(low_text) == len(text):
+        pos = low_text.find(low_url)
         if pos >= 0:
             return pos
-        pos = text.lower().find(bare.lower())
+    else:
+        m = re.search(re.escape(url), text, re.I)
+        if m is not None:
+            return m.start()
+    if low_url.startswith(("https://", "http://")):
+        bare = url.split("://", 1)[1]
+        pos = text.find(bare)
+        if pos < 0:
+            if len(low_text) == len(text):
+                pos = low_text.find(bare.lower())
+            else:
+                m = re.search(re.escape(bare), text, re.I)
+                pos = m.start() if m is not None else -1
         if pos >= 0:
+            if pos >= 8 and text[pos - 8 : pos].lower() == "https://":
+                return pos - 8
+            if pos >= 7 and text[pos - 7 : pos].lower() == "http://":
+                return pos - 7
             return pos
     return -1
 
@@ -121,12 +153,46 @@ class TgMessage:
     links: list[dict] = field(default_factory=list)
 
 
+def _has_two_non_filler_cjk(head: str, head_low: str) -> bool:
+    """段首前 48 字中，在任何可能触发 URL/参数剥离的标记之前，只要出现 ≥2 个非填充汉字即必非填充。"""
+    cut = len(head)
+    if "http" in head_low:
+        p = head_low.find("http")
+        if p < cut:
+            cut = p
+    if "magnet:" in head_low:
+        p = head_low.find("magnet:")
+        if p < cut:
+            cut = p
+    if "ed2k:" in head_low:
+        p = head_low.find("ed2k:")
+        if p < cut:
+            cut = p
+    # _PWD_QUERY_RE 仅匹配含 '=' 的 [?&](pwd|password|code|public)=...，不含 '=' 的 DV&HDR 绝不触发
+    if "=" in head_low:
+        for ch_m in ("?", "&"):
+            p = head_low.find(ch_m)
+            if 0 <= p < cut:
+                cut = p
+    if cut < 2:
+        return False
+    non_filler = 0
+    for ch in head[:cut]:
+        if "\u4e00" <= ch <= "\u9fff" and ch not in _FILLER_CJK_CHARS:
+            non_filler += 1
+            if non_filler >= 2:
+                return True
+    return False
+
+
 @lru_cache(maxsize=4096)
 def _is_filler_short(segment: str) -> bool:
     low = segment.lower()
-    if "http" in low or "magnet:" in low:
+    if _has_two_non_filler_cjk(segment, low):
+        return False
+    if "http" in low or "magnet:" in low or "ed2k:" in low:
         low = _EMBEDDED_LINK_RE.sub(" ", low)
-    if "?" in low or "&" in low:
+    if "=" in low and ("?" in low or "&" in low):
         low = _PWD_QUERY_RE.sub(" ", low)
     rest = _FILLER_WORDS.sub(" ", low)
     rest = _NON_ALNUM_RE.sub("", rest)
@@ -137,38 +203,34 @@ def _is_filler(segment: str) -> bool:
     """链接前文只有提取码/网盘名/镜像防失联宣传语这类填充时，不能当标题。"""
     if not segment:
         return True
-    # 零正则 O(1) 快判（无论长短都优先走！）：不含 URL/参数时，只要前 48 字内出现
-    # ≥2 个不在填充字表里的汉字，数学上 100% 不可能被 _FILLER_WORDS 消空，彻底省去 65 分支正则
-    if "http" not in segment and "magnet:" not in segment and "?" not in segment and "&" not in segment:
-        non_filler = 0
-        for ch in segment[:48]:
-            if "\u4e00" <= ch <= "\u9fff" and ch not in _FILLER_CJK_CHARS:
-                non_filler += 1
-                if non_filler >= 2:
-                    return False
-    # 短分隔语（夸克网盘 / 百度网盘 / 链接 / 备用地址 / 提取码）命中 O(1) 短串缓存
+    # 短分隔语（夸克网盘 / 百度网盘 / 链接 / 备用地址 / 提取码）直接命中 O(1) C 级 LRU 缓存
     if len(segment) <= 48:
         return _is_filler_short(segment)
-    if "http" not in segment and "magnet:" not in segment and "?" not in segment and "&" not in segment:
-        head = segment[:64].lower()
-        if len(_NON_ALNUM_RE.sub("", _FILLER_WORDS.sub(" ", head))) >= 10:
+    # 零正则 O(1) 快判：head 从索引 0 起，在首个链接/参数标记之前出现 ≥2 个非填充汉字必非填充。
+    head = segment[:48]
+    head_low = head.lower()
+    if _has_two_non_filler_cjk(head, head_low):
+        return False
+    head64_low = segment[:64].lower()
+    has_qparam64 = "=" in head64_low and ("?" in head64_low or "&" in head64_low)
+    if "http" not in head64_low and "magnet:" not in head64_low and "ed2k:" not in head64_low and not has_qparam64:
+        if len(_NON_ALNUM_RE.sub("", _FILLER_WORDS.sub(" ", head64_low))) >= 10:
             return False
     low = segment.lower()
-    if "http" in low or "magnet:" in low:
+    if "http" in low or "magnet:" in low or "ed2k:" in low:
         low = _EMBEDDED_LINK_RE.sub(" ", low)
-    if "?" in low or "&" in low:
+    if "=" in low and ("?" in low or "&" in low):
         low = _PWD_QUERY_RE.sub(" ", low)
     rest = _FILLER_WORDS.sub(" ", low)
     rest = _NON_ALNUM_RE.sub("", rest)  # 标点、emoji、纯数字
     return len(rest) < 2
 
 
-def _parse_posted_at(value: object) -> datetime | None:
-    if not value:
+@lru_cache(maxsize=4096)
+def _parse_posted_at_str(s: str) -> datetime | None:
+    s = s.strip()
+    if not s:
         return None
-    if isinstance(value, datetime):
-        return value
-    s = str(value).strip()
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     try:
@@ -183,42 +245,63 @@ def _parse_posted_at(value: object) -> datetime | None:
     return None
 
 
+def _parse_posted_at(value: object) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, str):
+        return _parse_posted_at_str(value)
+    if isinstance(value, datetime):
+        return value
+    return _parse_posted_at_str(str(value))
+
+
 def _fast_excerpt(flat: str, norm_terms: tuple[str, ...], width: int = 300) -> str:
     """已压平空白的文本快速摘要：复用预解析的 norm_terms，同时保留文首主标题避免简介关键词把片名裁掉。"""
-    if not flat:
+    if not flat or width <= 0:
         return ""
     if len(flat) <= width:
         return flat
     pos = -1
+    head_limit = max(0, width - min(40, width // 3))
     if norm_terms:
         low_flat: str | None = None
         norm_flat: str | None = None
-        head_limit = width - 40
         for nt in norm_terms:
             if nt.isascii():
                 if low_flat is None:
                     low_flat = flat.lower()
-                found = low_flat.find(nt)
+                found = low_flat.find(nt) if len(low_flat) == len(flat) else -1
             else:
                 found = flat.find(nt)
-                if found < 0:
-                    # 标点隔开的中文标题（如「沙丘：预言」对应「沙丘预言」）：若首二字已在文首窗口内，
-                    # 直接保留文首摘要，免去对整篇长文跑繁简归一（OpenCC）
-                    if len(nt) >= 2 and flat.find(nt[:2], 0, head_limit) >= 0:
-                        return flat[:width] + "…"
-                    if norm_flat is None:
-                        norm_flat = normalize_text(flat)
-                    found = norm_flat.find(nt)
-                    if found >= 0 and len(norm_flat) != len(flat):
-                        found = min(found, len(flat) - 1)
+                if found < 0 and any(ch.isascii() and ch.isalpha() for ch in nt):
+                    if low_flat is None:
+                        low_flat = flat.lower()
+                    found = low_flat.find(nt) if len(low_flat) == len(flat) else -1
             if found >= 0:
                 pos = found
                 break
-    if pos < 0 or pos < width - 40:
+            # 标点隔开的中文标题（如「沙丘：预言」对应「沙丘预言」）：仅当首二字与剩余后缀紧邻出现在文首窗口内
+            # 才直接保留文首摘要，免去长文繁简归一，同时防止合集首条「沙丘 (2021)」误截掉后段「沙丘預言」。
+            if not nt.isascii() and len(nt) >= 3:
+                p = flat.find(nt[:2], 0, head_limit)
+                if p >= 0 and flat.find(nt[2:], p + 2, min(head_limit, p + len(nt) + 6)) >= 0:
+                    return flat[:width] + "…"
+            if norm_flat is None:
+                norm_flat = normalize_text(flat) if len(flat) <= 512 else normalize_text_uncached(flat)
+            found = norm_flat.find(nt)
+            if found >= 0:
+                pos = map_norm_offset(flat, norm_flat, found, nt)
+                break
+    if pos < 0 or pos < head_limit:
         return flat[:width] + "…"
     # 命中点在长正文深处：保留文首 96 字主标题 + 命中上下文窗口，避免丢掉「名称：... 描述：...」头信息
     head_len = min(96, width // 3)
-    tail_budget = max(80, width - head_len - 3)
+    if head_len == 0:
+        start = max(0, pos - width // 2)
+        end = min(len(flat), start + width)
+        start = max(0, end - width)
+        return ("…" if start > 0 else "") + flat[start:end] + ("…" if end < len(flat) else "")
+    tail_budget = max(1, width - head_len - 3)
     start = max(head_len, pos - tail_budget // 2)
     end = min(len(flat), start + tail_budget)
     start = max(head_len, end - tail_budget)
@@ -230,16 +313,25 @@ def _fast_excerpt(flat: str, norm_terms: tuple[str, ...], width: int = 300) -> s
 def _all_link_spans(text: str, *, expected_links: int = 0) -> list[tuple[int, int]]:
     """单遍扫出正文内所有链接区间，避免多链接消息 O(M²) 重复正则扫描。
 
-    若 URL_RE + MAGNET_RE 已找齐全部链接，跳过昂贵的 50 分支裸域名正则 BARE_PAN_RE。
+    若 URL + MAGNET + ED2K 已找齐全部链接，跳过昂贵的 50 分支裸域名正则 BARE_PAN_RE。
     """
     spans: list[tuple[int, int]] = []
-    if "http" in text:
-        for m in URL_RE.finditer(text):
-            spans.append((m.start(), m.end()))
-    if "magnet:" in text:
+    low_text: str | None = None
+    if "://" in text:
+        if "http" in text or "http" in (low_text := text.lower()):
+            for m in _URL_SPAN_RE.finditer(text):
+                if detect_pan_type(m.group(0)).value != "other":
+                    spans.append((m.start(), m.end()))
+    if "magnet:" in text or (
+        ("t:" in text or "T:" in text)
+        and "magnet:" in (low_text if low_text is not None else (low_text := text.lower()))
+    ):
         for m in MAGNET_RE.finditer(text):
             spans.append((m.start(), m.end()))
-    if "ed2k://" in text.lower():
+    if "ed2k://" in text or (
+        ("k://" in text or "K://" in text)
+        and "ed2k://" in (low_text if low_text is not None else (low_text := text.lower()))
+    ):
         for m in ED2K_RE.finditer(text):
             spans.append((m.start(), m.end()))
     if (expected_links <= 0 or len(spans) < expected_links) and "." in text and "/" in text:
@@ -286,6 +378,10 @@ def _local_title_with_spans(
         if not any(term_present_norm(norm_seg, t) for t in req_terms):
             if header_matches_kw:
                 return None
+    if segment[-1] in _TRAIL_LABEL_LAST_CHARS or _has_embedded_link(segment):
+        segment = _strip_embedded_urls(segment, already_flat=True)
+        if not segment:
+            return None
     return _fast_excerpt(segment, norm_terms, width) or None
 
 
@@ -306,6 +402,10 @@ def local_title(text: str, url: str, kw: str, width: int = 300) -> str | None:
             header = text[:first_link_pos]
             if header and all(term_present(header, t) for t in required):
                 return None
+    if segment[-1] in _TRAIL_LABEL_LAST_CHARS or _has_embedded_link(segment):
+        segment = _strip_embedded_urls(segment)
+        if not segment:
+            return None
     return excerpt(segment, kw, width) or None
 
 
@@ -327,27 +427,19 @@ def rows_to_hits(
     raw_terms = (subject_terms(kw) or query_terms(kw)) if kw else []
     norm_terms = tuple(nt for t in raw_terms if (nt := normalize_text(t)))
     hits: list[RawHit] = []
+    hits_append = hits.append
+    fast_construct = RawHit.fast_construct
 
     for row in rows:
         links = row.get("links") or []
         if not links:
             continue
-        origin = f"https://t.me/{row['channel']}/{row['msg_id']}"
+        channel = row["channel"]
+        origin = f"https://t.me/{channel}/{row['msg_id']}"
         raw_text = row.get("text") or ""
-        if "\n" not in raw_text and "\r" not in raw_text and "\t" not in raw_text and "  " not in raw_text:
-            full_text = raw_text.strip()
-        else:
-            full_text = " ".join(raw_text.split())
+        full_text = " ".join(raw_text.split()) if raw_text else ""
         posted = _parse_posted_at(row.get("posted_at"))
-        source = f"tg:{row['channel']}"
-        _fallback_cache: list[str | None] = []
-
-        def get_fallback() -> str | None:
-            if not _fallback_cache:
-                _fallback_cache.append(
-                    _fast_excerpt(_strip_embedded_urls(full_text, already_flat=True), norm_terms, 300) or None
-                )
-            return _fallback_cache[0]
+        source = f"tg:{channel}"
 
         if use_fast:
             if len(links) == 1:
@@ -365,15 +457,16 @@ def rows_to_hits(
                         if has_cjk_req and not _CJK_CHAR_RE.search(seg) and _CJK_CHAR_RE.search(full_text, pos):
                             title = None
                         else:
-                            if seg[-1] in _TRAIL_LABEL_LAST_CHARS or "http" in seg or "magnet:" in seg:
+                            if seg[-1] in _TRAIL_LABEL_LAST_CHARS or _has_embedded_link(seg):
                                 seg = _strip_embedded_urls(seg, already_flat=True)
-                            title = _fast_excerpt(seg, norm_terms, 300) or None
-                title = title or get_fallback()
+                            title = _fast_excerpt(seg, norm_terms, 300) or None if seg else None
+                if not title:
+                    title = _fast_excerpt(_strip_embedded_urls(full_text, already_flat=True), norm_terms, 300) or None
                 pwd = link.get("pwd")
                 if not pwd and ("?" in url or "#" in url or "&" in url):
                     pwd = pwd_from_url(url)
-                hits.append(
-                    RawHit.fast_construct(
+                hits_append(
+                    fast_construct(
                         source=source,
                         kind="tg",
                         url=url,
@@ -385,6 +478,8 @@ def rows_to_hits(
                 )
                 continue
 
+            _fallback_done = False
+            _fallback_val: str | None = None
             spans = _all_link_spans(full_text, expected_links=len(links))
             span_starts = [s for s, _ in spans]
             span_pos_map: dict[str, int] = {}
@@ -427,12 +522,20 @@ def rows_to_hits(
             for link, url, lt in row_items:
                 if drop_ascii_siblings and lt and not _CJK_CHAR_RE.search(lt):
                     continue
-                title = lt or get_fallback()
+                if lt:
+                    title = lt
+                else:
+                    if not _fallback_done:
+                        _fallback_val = _fast_excerpt(
+                            _strip_embedded_urls(full_text, already_flat=True), norm_terms, 300
+                        ) or None
+                        _fallback_done = True
+                    title = _fallback_val
                 pwd = link.get("pwd")
                 if not pwd and ("?" in url or "#" in url or "&" in url):
                     pwd = pwd_from_url(url)
-                hits.append(
-                    RawHit.fast_construct(
+                hits_append(
+                    fast_construct(
                         source=source,
                         kind="tg",
                         url=url,
@@ -445,7 +548,7 @@ def rows_to_hits(
             continue
 
         # 自定义 local_title_fn 兼容路径
-        fallback = get_fallback()
+        fallback = _fast_excerpt(_strip_embedded_urls(full_text, already_flat=True), norm_terms, 300) or None
         for link in links:
             try:
                 url = (link or {}).get("url")
@@ -468,11 +571,27 @@ def rows_to_hits(
     return hits
 
 
+_CHANNELS_CACHE: dict[str, tuple[int, int, tuple[str, ...]]] = {}
+
+
+def invalidate_channels_cache(path: str | Path | None = None) -> None:
+    if path is None:
+        _CHANNELS_CACHE.clear()
+    else:
+        _CHANNELS_CACHE.pop(str(Path(path).resolve()), None)
+
+
 def load_channels(path: str | Path | None = None) -> list[str]:
-    """读取频道清单（# 注释、空行忽略），按小写去重、保留第一次出现的写法。"""
+    """读取频道清单（# 注释、空行忽略），按小写去重、保留第一次出现的写法（按 mtime+size 缓存）。"""
     file = Path(path) if path is not None else _default_channels_file()
-    if not file.exists():
+    try:
+        st = file.stat()
+    except OSError:
         return []
+    key = str(file.resolve())
+    cached = _CHANNELS_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return list(cached[2])
     out: list[str] = []
     seen: set[str] = set()
     for line in file.read_text(encoding="utf-8").splitlines():
@@ -480,6 +599,9 @@ def load_channels(path: str | Path | None = None) -> list[str]:
         if name and name.lower() not in seen:
             seen.add(name.lower())
             out.append(name)
+    if len(_CHANNELS_CACHE) > 8:
+        _CHANNELS_CACHE.clear()
+    _CHANNELS_CACHE[key] = (st.st_mtime_ns, st.st_size, tuple(out))
     return out
 
 

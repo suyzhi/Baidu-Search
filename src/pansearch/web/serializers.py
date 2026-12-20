@@ -161,17 +161,54 @@ def verify_response_item(item: VerifyItem, res) -> dict:
 
 
 def serialize_outcome(outcome: SearchOutcome, limit: int) -> dict:
-    results = outcome.resources[:limit]
+    all_resources = outcome.resources
+    results = all_resources[:limit]
     # 全量结果（不止 limit 条）里每种网盘有多少条：前端据此在筛选芯片上显示数量，
     # 并在本地切换类型，不必为换个网盘类型把整次搜索重跑一遍。
     type_counts: dict[str, int] = {}
-    for res in outcome.resources:
-        type_counts[res.pan_type.value] = type_counts.get(res.pan_type.value, 0) + 1
+    for res in all_resources:
+        pt = res.pan_type.value
+        type_counts[pt] = type_counts.get(pt, 0) + 1
+
+    kw = outcome.keyword
+    _excerpt = excerpt
+    serialized_results: list[dict] = []
+    append = serialized_results.append
+    for res in results:
+        verify = res.verify
+        st = verify.status if verify is not None else res.status
+        pt = res.pan_type
+        shared_at = res.shared_at
+        append({
+            "title": res.title,
+            "display_title": _excerpt(res.title, kw, 110),
+            "pan_type": pt.value,
+            "pan_label": pt.label,
+            "url": res.open_url(),
+            "copy_text": res.copy_text(),
+            "pwd": res.pwd,
+            "status": st.value,
+            "status_label": res.status_label,
+            "alive": st.alive,
+            "pwd_verified": bool(verify and verify.pwd_verified),
+            "errno": verify.errno if verify is not None else None,
+            "note": verify.note if verify is not None else None,
+            "method": verify.method if verify is not None else None,
+            "sources": res.sources,
+            "kinds": res.kinds,
+            "origins": res.origins,
+            "hit_count": res.hit_count,
+            "size": res.size,
+            "shared_at": shared_at.strftime("%Y-%m-%d") if shared_at is not None else None,
+            "score": res.score,
+            "work_group": res.work_group,
+            "group_size": res.group_size,
+        })
 
     return {
         "type_counts": type_counts,
-        "total": len(outcome.resources),
-        "keyword": outcome.keyword,
+        "total": len(all_resources),
+        "keyword": kw,
         "raw_hits": outcome.raw_hits,
         "dedup_count": outcome.dedup_count,
         "pruned": outcome.pruned,
@@ -194,28 +231,7 @@ def serialize_outcome(outcome: SearchOutcome, limit: int) -> dict:
         "adult_pruned": outcome.adult_pruned,
         "dead_skipped": outcome.dead_skipped,
         "verify_stats": outcome.verify_stats,
-        "results": [
-            {
-                "title": res.title,
-                "display_title": excerpt(res.title, outcome.keyword, 110),
-                "pan_type": res.pan_type.value,
-                "pan_label": res.pan_type.label,
-                "url": res.open_url(),
-                "copy_text": res.copy_text(),
-                "pwd": res.pwd,
-                **status_fields(res),
-                "sources": res.sources,
-                "kinds": res.kinds,
-                "origins": res.origins,
-                "hit_count": res.hit_count,
-                "size": res.size,
-                "shared_at": res.shared_at.strftime("%Y-%m-%d") if res.shared_at else None,
-                "score": res.score,
-                "work_group": res.work_group,
-                "group_size": res.group_size,
-            }
-            for res in results
-        ],
+        "results": serialized_results,
     }
 
 

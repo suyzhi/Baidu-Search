@@ -11,8 +11,16 @@ from typing import Optional
 import typer
 from rich.markup import escape
 
-from ..ops.maintain import run_maintenance
 from .render import console
+
+
+def __getattr__(name: str):
+    if name == "run_maintenance":
+        from ..ops.maintain import run_maintenance
+
+        globals()["run_maintenance"] = run_maintenance
+        return run_maintenance
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register(app: typer.Typer) -> None:
@@ -35,9 +43,14 @@ def register(app: typer.Typer) -> None:
 
         装成定时任务：./scripts/ops/install-schedule.sh
         """
+        fn = globals().get("run_maintenance")
+        if fn is None:
+            from ..ops.maintain import run_maintenance as fn
+
+            globals()["run_maintenance"] = fn
         with console.status("[cyan]维护中（加深 TG 索引 + 复验过期链接）…[/cyan]"):
             report = asyncio.run(
-                run_maintenance(
+                fn(
                     index_pages=index_pages,
                     verify_limit=verify_limit,
                     budget=budget,

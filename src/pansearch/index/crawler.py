@@ -13,7 +13,7 @@ import time
 
 import httpx
 
-from ..core.http import DEFAULT_UA, parse_retry_after
+from ..core.http import DEFAULT_UA, default_ssl_context, parse_retry_after
 from ..core.logging import get_logger
 from .parser import TgMessage, load_channels, parse_channel_page
 from .store import _KEEP, TgIndex
@@ -278,6 +278,7 @@ class TgCrawler:
             timeout=self.timeout,
             follow_redirects=True,
             http2=True,
+            verify=default_ssl_context(),
             headers={"User-Agent": UA},
         ) as client:
             results = await asyncio.gather(

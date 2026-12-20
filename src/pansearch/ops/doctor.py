@@ -35,7 +35,9 @@ from ..core.config import (
     tg_index_db_path,
     verify_db_path,
     verify_ttl_hours,
+    yaml_load,
 )
+from ..core.http import default_ssl_context
 from ..index import store as index_store
 from ..index.crawler import EMPTY_SKIP_STREAK, VALUABLE_CHANNEL_MIN_LINKS
 from ..verify import cache as verify_cache_mod
@@ -288,7 +290,7 @@ def _check_sites_config() -> DoctorCheck:
             detail={"path": str(path), "exists": False},
         )
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = yaml_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
         return DoctorCheck(
             name="config.sites",
@@ -422,7 +424,7 @@ def _check_yaml_configs() -> DoctorCheck:
             missing.append(name)
             continue
         try:
-            parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+            parsed = yaml_load(path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError) as exc:
             failed.append(f"{name}: {exc}")
             continue
@@ -977,7 +979,11 @@ def _probe_live_pansou(base_url: str, timeout: float) -> DoctorCheck:
     url = f"{base_url.rstrip('/')}/api/search"
     t0 = time.monotonic()
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            verify=default_ssl_context(http2=False),
+        ) as client:
             resp = client.get(url, params={"kw": "test"})
         ms = round((time.monotonic() - t0) * 1000, 1)
         if resp.status_code == 200:
@@ -1006,7 +1012,11 @@ def _probe_live_searxng(template_url: str, timeout: float) -> DoctorCheck:
     url = template_url.replace("{q}", "test")
     t0 = time.monotonic()
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            verify=default_ssl_context(http2=False),
+        ) as client:
             resp = client.get(url)
         ms = round((time.monotonic() - t0) * 1000, 1)
         if resp.status_code == 200:
@@ -1051,7 +1061,11 @@ def _probe_live_telegram(timeout: float) -> DoctorCheck:
     url = "https://t.me/s/telegram"
     t0 = time.monotonic()
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        with httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            verify=default_ssl_context(http2=False),
+        ) as client:
             resp = client.get(url)
         ms = round((time.monotonic() - t0) * 1000, 1)
         if resp.status_code == 200:

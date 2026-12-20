@@ -44,6 +44,17 @@
   let historyData = {recent: [], popular: []};
   let dropdownIdx = -1, dropdownItems = [];
   let favorites = [];
+  let favUrlSet = new Set();
+  let lastByUrl = new Map();
+  const hayCache = new WeakMap();
+  let cachedHlKey = null, cachedHlRe = null;
+  let localFilterTimer = null;
+
+  function rebuildLastIndex() {
+    lastByUrl = new Map();
+    if (!last || !Array.isArray(last.results)) return;
+    for (const r of last.results) lastByUrl.set(r.url, r);
+  }
 
   const cards = new Map();           // url -> {sig, el}
   const checking = new Set();        // urls currently being verified
@@ -193,9 +204,10 @@
     syncFavCount();
   }
   function isFavorite(url) {
-    return favorites.some(f => f.url === url);
+    return favUrlSet.has(url);
   }
   function syncFavCount() {
+    favUrlSet = new Set(favorites.map(f => f.url));
     const n = String(favorites.length);
     $('#favCount').textContent = n;
     $('#favDrawerCount').textContent = n;
@@ -575,12 +587,11 @@
       const data = await resp.json();
       if (gen !== generation) return;
       fetchedTypes.add(typeVal);
-      const existing = new Set((last.results || []).map(r => r.url));
       let addedAlive = 0;
       for (const r of (data.results || [])) {
-        if (!existing.has(r.url)) {
-          existing.add(r.url);
+        if (!lastByUrl.has(r.url)) {
           last.results.push(r);
+          lastByUrl.set(r.url, r);
           if (r.alive) addedAlive++;
         }
       }
@@ -714,7 +725,10 @@
     $('#quickAlive').setAttribute('aria-pressed', 'false');
     $('#quickHasPwd').classList.remove('on');
     $('#quickHasPwd').setAttribute('aria-pressed', 'false');
+    clearTimeout(localFilterTimer);
+    localFilterTimer = null;
     cards.clear();
+    lastByUrl.clear();
     checking.clear();
     requested.clear();
     selected.clear();
@@ -817,11 +831,16 @@
   function highlightText(text, keyword, extra) {
     const raw = String(text || '');
     if (!raw) return '';
-    const terms = extractHighlightTerms(keyword, extra);
-    if (!terms.length) return esc(raw);
-    const alts = terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const re = new RegExp('(' + alts.join('|') + ')', 'gi');
-    const parts = raw.split(re);
+    const key = String(keyword || '') + '\u0002' + String(extra || '');
+    if (key !== cachedHlKey) {
+      cachedHlKey = key;
+      const terms = extractHighlightTerms(keyword, extra);
+      cachedHlRe = terms.length
+        ? new RegExp('(' + terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi')
+        : null;
+    }
+    if (!cachedHlRe) return esc(raw);
+    const parts = raw.split(cachedHlRe);
     let out = '';
     for (let i = 0; i < parts.length; i++) {
       if (!parts[i]) continue;
@@ -874,8 +893,12 @@
       if (quickHasPwd && !r.pwd) return false;
       if (activeSourceFilter && !matchesSourceFilter(r, activeSourceFilter)) return false;
       if (lf.includes.length || lf.excludes.length) {
-        const hay = [r.title, r.display_title, r.pan_label, r.size, r.url, ...(r.sources || [])]
-          .filter(Boolean).join(' ').toLowerCase();
+        let hay = hayCache.get(r);
+        if (hay === undefined) {
+          hay = [r.title, r.display_title, r.pan_label, r.size, r.url, ...(r.sources || [])]
+            .filter(Boolean).join(' ').toLowerCase();
+          hayCache.set(r, hay);
+        }
         for (const inc of lf.includes) if (!hay.includes(inc)) return false;
         for (const exc of lf.excludes) if (hay.includes(exc)) return false;
       }
@@ -916,7 +939,8 @@
   $('#localFilter').addEventListener('input', e => {
     localFilter = e.target.value;
     shown = PAGE;
-    renderResults();
+    clearTimeout(localFilterTimer);
+    localFilterTimer = setTimeout(renderResults, 50);
   });
   $('#activeSrcWrap').addEventListener('click', e => {
     if (e.target.closest('[data-clear-src]')) {
@@ -974,20 +998,20 @@
   // ---- 批量栏与导出引擎（CSV BOM + RFC-4180 + 防公式注入 / JSON / Markdown）----
   function selectedItems() {
     if (!last) return [];
-    const byUrl = new Map((last.results || []).map(r => [r.url, r]));
     const out = [];
-    selected.forEach(u => { if (byUrl.has(u)) out.push(byUrl.get(u)); });
+    selected.forEach(u => {
+      const item = lastByUrl.get(u);
+      if (item) out.push(item);
+    });
     return out;
   }
 
   function renderBatchBar() {
     if (!last) { batchBarEl.hidden = true; return; }
-    const existing = new Set((last.results || []).map(r => r.url));
     const hideDead = $('#aliveOnly').checked;
-    const byUrl = new Map((last.results || []).map(r => [r.url, r]));
     for (const u of [...selected]) {
-      const r = byUrl.get(u);
-      if (!existing.has(u) || (hideDead && r && DEAD.has(r.status))) selected.delete(u);
+      const r = lastByUrl.get(u);
+      if (!r || (hideDead && DEAD.has(r.status))) selected.delete(u);
     }
     const n = selected.size;
     $('#batchCount').textContent = String(n);
@@ -1105,10 +1129,15 @@
     if (v.title && !r.title) {
       r.title = v.title;
       r.display_title = v.display_title || v.title;
+      hayCache.delete(r);
     } else if (v.display_title && !r.display_title) {
       r.display_title = v.display_title;
+      hayCache.delete(r);
     }
-    if (v.size && !r.size) r.size = v.size;
+    if (v.size && !r.size) {
+      r.size = v.size;
+      hayCache.delete(r);
+    }
 
     const nowAlive = !!r.alive;
     const nowDead = DEAD.has(r.status);
@@ -1194,7 +1223,7 @@
 
   async function reverifyCard(url) {
     if (!last) return;
-    const r = (last.results || []).find(item => item.url === url);
+    const r = lastByUrl.get(url);
     if (!r || checking.has(url)) return;
     const gen = generation;
     checking.add(url);
@@ -1243,7 +1272,9 @@
     activeSourceFilter = '';
     localFilter = '';
     $('#localFilter').value = '';
-    cards.clear(); checking.clear(); requested.clear();
+    clearTimeout(localFilterTimer);
+    localFilterTimer = null;
+    cards.clear(); lastByUrl.clear(); checking.clear(); requested.clear();
     selected.clear(); expanded.clear(); fetchedTypes.clear();
     syncChips();
     renderBatchBar();
@@ -1279,6 +1310,7 @@
         if (event.event !== 'progress' && event.event !== 'complete') return;
         complete = event.event === 'complete';
         last = event.data;
+        rebuildLastIndex();
         lastPending = !complete;
         lastSecs = ((Date.now() - t0) / 1000).toFixed(1);
         render();
@@ -1649,7 +1681,7 @@
     }
     const favBtn = e.target.closest('[data-fav]');
     if (favBtn && last) {
-      const r = (last.results || []).find(item => item.url === favBtn.dataset.fav);
+      const r = lastByUrl.get(favBtn.dataset.fav);
       if (r) toggleFavorite(r);
       return;
     }

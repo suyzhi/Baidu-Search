@@ -10,7 +10,13 @@ import unicodedata
 from pathlib import Path
 
 from ..core.logging import get_logger
-from ..parsing.query import matching_text, normalize_text, term_present, term_present_norm
+from ..parsing.query import (
+    matching_text,
+    normalize_text,
+    strip_url_noise,
+    term_present,
+    term_present_norm,
+)
 from .text import match_phrase, ngram_tokens, token_df, total_fts_docs
 
 logger = get_logger(__name__)
@@ -46,10 +52,10 @@ def _sql_symbol_filters(check: list[str], need_all: bool) -> tuple[str, tuple]:
             continue
         if "#" in t:
             clauses.append("(instr(m.text, ?) > 0 OR instr(m.text, ?) > 0 OR instr(m.text, '＃') > 0)")
-            params.extend((t.lower(), t.upper()))
+            params.extend((t.upper(), t.lower()))
         elif "+" in t:
             clauses.append("(instr(m.text, ?) > 0 OR instr(m.text, ?) > 0 OR instr(m.text, '＋') > 0)")
-            params.extend((t.lower(), t.upper()))
+            params.extend((t.upper(), t.lower()))
     if not clauses:
         return "", ()
     return " WHERE " + " AND ".join(clauses), tuple(params)
@@ -78,7 +84,7 @@ def recheck(text: str, terms: list[str], need_all: bool) -> bool:
                     return False
                 continue
             if low_ascii is None:
-                low_ascii = text.lower()
+                low_ascii = strip_url_noise(text.lower())
             if t not in low_ascii:
                 if has_fw is None:
                     has_fw = bool(_FULLWIDTH_ASCII_RE.search(text))
@@ -107,6 +113,30 @@ def recheck(text: str, terms: list[str], need_all: bool) -> bool:
         elif need_all:
             return False
     return need_all
+
+
+def _fetch_messages_by_rowids(
+    conn: sqlite3.Connection, rowids: list[int]
+) -> dict[int, tuple]:
+    """按升序 rowid 批量顺序回表，避免随机逆序跳页与重复读取跨层已见行。"""
+    if not rowids:
+        return {}
+    sorted_ids = sorted(rowids)
+    by_id: dict[int, tuple] = {}
+    for i in range(0, len(sorted_ids), 500):
+        chunk = sorted_ids[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        for row in conn.execute(
+            "SELECT rowid, channel, msg_id, posted_at, text, links FROM tg_messages"
+            f" WHERE rowid IN ({marks})",
+            chunk,
+        ):
+            by_id[row[0]] = row
+    return by_id
+
+
+# 仅当最小词频不超过此阈值时，FTS5 正向全扫 rowid 并在 Python 取最新 N 条（比 ORDER BY rowid DESC 快 3~7 倍）
+_FWD_ROWID_MAX_DF = 2500
 
 
 def _tier_df_bounds(
@@ -248,6 +278,157 @@ def search_fts(
                 fetch_limit = min(SCAN_CAP, 1500) if (sym_where and len(out) >= 20) else SCAN_CAP
             else:
                 fetch_limit = min(SCAN_CAP, want + len(seen) + (0 if small_db else 8))
+
+            # 快路径（大库非 bm25 且无符号下推）：
+            # 1) 仅从 tg_fts 读取 8 字节 rowid（小词频走正向全扫快 3~7 倍，Python 取最新 N 条）；
+            # 2) 先在 Python 剔除跨层已见 rowid，再按升序 rowid 批量顺序回表 tg_messages，
+            #    零重复回表、顺序 B-tree I/O，同时保持对幽灵行与 recheck 预算的完整兜底。
+            if not use_bm25 and not small_db and not sym_where:
+                tier: list[dict] = []
+                cand_ids: list[int] | None = None
+                used_fwd_complete = False
+                if (
+                    not is_or
+                    and not tier_prefix
+                    and min_df > 0
+                    and min_df <= max(want, _FWD_ROWID_MAX_DF)
+                ):
+                    fwd_cap = min(SCAN_CAP, min_df + 64)
+                    raw_ids = [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT rowid FROM tg_fts WHERE tg_fts MATCH ? LIMIT ?",
+                            (match, fwd_cap),
+                        )
+                    ]
+                    if len(raw_ids) < fwd_cap:
+                        used_fwd_complete = True
+                        cand_ids = [rid for rid in reversed(raw_ids) if rid not in seen]
+
+                if used_fwd_complete:
+                    assert cand_ids is not None
+                    if not check:
+                        offset = 0
+                        n_cand = len(cand_ids)
+                        while len(tier) < want and offset < n_cand:
+                            need = want - len(tier)
+                            batch_ids = cand_ids[offset : offset + need + 16]
+                            offset += len(batch_ids)
+                            by_id = _fetch_messages_by_rowids(conn, batch_ids)
+                            for rid in batch_ids:
+                                row = by_id.get(rid)
+                                if row is None:
+                                    continue
+                                rowid, channel, msg_id, posted_at, text, links = row
+                                if not links or links == "[]":
+                                    continue
+                                seen.add(rowid)
+                                tier.append({
+                                    "channel": channel,
+                                    "msg_id": msg_id,
+                                    "posted_at": posted_at,
+                                    "text": text,
+                                    "links": json.loads(links),
+                                    "hits": hits,
+                                    "bm25": 0.0,
+                                })
+                                if len(tier) >= want:
+                                    break
+                    else:
+                        chunk_sz = min(256, max(64, want * 2))
+                        for offset in range(0, len(cand_ids), chunk_sz):
+                            if len(tier) >= want or spent > RECHECK_BUDGET_SECONDS:
+                                break
+                            batch_ids = cand_ids[offset : offset + chunk_sz]
+                            by_id = _fetch_messages_by_rowids(conn, batch_ids)
+                            for rid in batch_ids:
+                                if spent > RECHECK_BUDGET_SECONDS:
+                                    break
+                                row = by_id.get(rid)
+                                if row is None:
+                                    continue
+                                rowid, channel, msg_id, posted_at, text, links = row
+                                if not links or links == "[]":
+                                    continue
+                                t0 = time.perf_counter()
+                                passed = recheck(text or "", check, need_all)
+                                spent += time.perf_counter() - t0
+                                if not passed:
+                                    if spent > RECHECK_BUDGET_SECONDS:
+                                        break
+                                    continue
+                                seen.add(rowid)
+                                tier.append({
+                                    "channel": channel,
+                                    "msg_id": msg_id,
+                                    "posted_at": posted_at,
+                                    "text": text,
+                                    "links": json.loads(links),
+                                    "hits": hits,
+                                    "bm25": 0.0,
+                                })
+                                if len(tier) >= want or spent > RECHECK_BUDGET_SECONDS:
+                                    break
+                else:
+                    # 单游标流式 DESC 取 rowid + 升序批量回表：
+                    # 绝不预先物化 SCAN_CAP(30000) 条 rowid，也无需多轮 rowid < ? 重扫，
+                    # 自然穿透任意连续幽灵行 / 无链行 / 已见行，并在每条严格守住 recheck 预算。
+                    fts_cur = conn.execute(
+                        "SELECT rowid FROM tg_fts WHERE tg_fts MATCH ?"
+                        " ORDER BY rowid DESC LIMIT ?",
+                        (match, SCAN_CAP),
+                    )
+                    try:
+                        first_chunk = True
+                        while len(tier) < want and not (check and spent > RECHECK_BUDGET_SECONDS):
+                            need = want - len(tier)
+                            if check:
+                                batch_sz = min(256, max(64, need * 2))
+                            else:
+                                extra = min(256, len(seen)) if first_chunk else 0
+                                batch_sz = min(500, need + 24 + extra)
+                            first_chunk = False
+                            raw_rows = fts_cur.fetchmany(batch_sz)
+                            if not raw_rows:
+                                break
+                            batch_ids = [r[0] for r in raw_rows if r[0] not in seen]
+                            if not batch_ids:
+                                continue
+                            by_id = _fetch_messages_by_rowids(conn, batch_ids)
+                            for rid in batch_ids:
+                                if check and spent > RECHECK_BUDGET_SECONDS:
+                                    break
+                                row = by_id.get(rid)
+                                if row is None:
+                                    continue
+                                rowid, channel, msg_id, posted_at, text, links = row
+                                if not links or links == "[]":
+                                    continue
+                                if check:
+                                    t0 = time.perf_counter()
+                                    passed = recheck(text or "", check, need_all)
+                                    spent += time.perf_counter() - t0
+                                    if not passed:
+                                        if spent > RECHECK_BUDGET_SECONDS:
+                                            break
+                                        continue
+                                seen.add(rowid)
+                                tier.append({
+                                    "channel": channel,
+                                    "msg_id": msg_id,
+                                    "posted_at": posted_at,
+                                    "text": text,
+                                    "links": json.loads(links),
+                                    "hits": hits,
+                                    "bm25": 0.0,
+                                })
+                                if len(tier) >= want or (check and spent > RECHECK_BUDGET_SECONDS):
+                                    break
+                    finally:
+                        fts_cur.close()
+                tier.sort(key=lambda d: d["posted_at"] or "", reverse=True)
+                out.extend(tier)
+                continue
 
             # SQLite FTS5 正向扫描（无 ORDER BY）比倒排逆序解压（ORDER BY rowid DESC）快 2~3 倍：
             # 仅当最小词频 ≤ want（全部命中必然装得进结果集），或多词精确 AND 交集规模极小时启用，

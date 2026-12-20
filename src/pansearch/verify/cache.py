@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -66,22 +67,76 @@ def dead_key(surl_or_key: str) -> str:
     return key if ":" in key else f"baidu:{key}"
 
 
+_DEAD_CACHE_LOCK = threading.Lock()
+_DEAD_CACHE: dict[str, tuple[tuple, frozenset[str]]] = {}
+_DEAD_CACHE_GEN = 0
+_DEAD_CACHE_MAX_ROWS = 100000
+
+
+def _bump_dead_cache_gen() -> None:
+    global _DEAD_CACHE_GEN
+    with _DEAD_CACHE_LOCK:
+        _DEAD_CACHE_GEN += 1
+
+
+def _dead_file_stamp(target: Path, gen: int) -> tuple | None:
+    try:
+        st = target.stat()
+    except OSError:
+        return None
+    wal = target.with_name(target.name + "-wal")
+    try:
+        wst = wal.stat()
+        wal_sig = (wst.st_mtime_ns, wst.st_ctime_ns, wst.st_size)
+    except OSError:
+        wal_sig = (0, 0, 0)
+    return (gen, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, wal_sig)
+
+
 def dead_subset(keys, path: str | Path | None = None) -> set[str]:
     """keys 里已确认失效的那些。
 
-    每次新开一条只读连接：搜索的去重/打分在工作线程里跑，不和事件循环线程上的
-    共享缓存连接抢同一个 sqlite 句柄；WAL 下只读连接毫秒级。库或表不存在时返回空集。
+    小/中规模死链表（≤10 万行）按 (in-proc gen, db+wal stat) 缓存只读 frozenset，
+    跨进程写入或同进程 mark_dead/clear_dead 立即失效；大表退回分块只读 SQL 查询。
     """
     keys = [k for k in dict.fromkeys(keys) if k]
     target = Path(path) if path is not None else _default_db()
     if not keys or not target.exists():
         return set()
+    resolved = str(target.resolve())
+    with _DEAD_CACHE_LOCK:
+        gen = _DEAD_CACHE_GEN
+        cached = _DEAD_CACHE.get(resolved)
+    stamp = _dead_file_stamp(target, gen)
+    if stamp is not None and cached is not None and cached[0] == stamp:
+        dead_set = cached[1]
+        return {k for k in keys if k in dead_set}
+
     out: set[str] = set()
     try:
         conn = sqlite3.connect(_ro_uri(target), uri=True, timeout=2)
     except sqlite3.Error:
         return set()
     try:
+        cnt_row = conn.execute("SELECT COUNT(*) FROM dead_links").fetchone()
+        total = int(cnt_row[0]) if cnt_row else 0
+        if total == 0:
+            if stamp is not None:
+                with _DEAD_CACHE_LOCK:
+                    if _DEAD_CACHE_GEN == gen:
+                        if len(_DEAD_CACHE) > 8:
+                            _DEAD_CACHE.clear()
+                        _DEAD_CACHE[resolved] = (stamp, frozenset())
+            return set()
+        if total <= _DEAD_CACHE_MAX_ROWS:
+            dead_set = frozenset(k for (k,) in conn.execute("SELECT key FROM dead_links"))
+            if stamp is not None:
+                with _DEAD_CACHE_LOCK:
+                    if _DEAD_CACHE_GEN == gen:
+                        if len(_DEAD_CACHE) > 8:
+                            _DEAD_CACHE.clear()
+                        _DEAD_CACHE[resolved] = (stamp, dead_set)
+            return {k for k in keys if k in dead_set}
         for i in range(0, len(keys), 500):
             chunk = keys[i:i + 500]
             marks = ",".join("?" * len(chunk))
@@ -152,6 +207,11 @@ class VerifyCache:
             logger.warning("开启 WAL 失败，退回默认 journal 模式（path=%s）：%s", self.path, exc)
         self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        try:
+            self.conn.execute("PRAGMA cache_size=-4096")
+            self.conn.execute("PRAGMA temp_store=MEMORY")
+        except sqlite3.Error:
+            pass
 
     def _migrate(self, *, backfill_dead: bool = False) -> None:
         """旧库补列，严格向后兼容（不升 CACHE_VERSION，不破坏既有缓存）。"""
@@ -200,6 +260,7 @@ class VerifyCache:
                 " VALUES (?, ?, ?, ?, ?)",
                 backfill,
             )
+        _bump_dead_cache_gen()
 
     @staticmethod
     def make_key(surl: str, pwd: str | None = None) -> str:
@@ -237,16 +298,21 @@ class VerifyCache:
         """批量查询验活缓存（单次 IN 查询替代 N 次往返，大幅加速大结果集验活恢复）。"""
         if not items:
             return {}
-        key_to_pair: dict[str, tuple[str, str | None]] = {}
+        key_to_pairs: dict[str, list[tuple[str, str | None]]] = {}
         for surl, pwd in items:
             if not surl:
                 continue
             mk = self.make_key(surl, pwd)
-            key_to_pair.setdefault(mk, (surl, pwd))
-        if not key_to_pair:
+            bucket = key_to_pairs.get(mk)
+            pair = (surl, pwd)
+            if bucket is None:
+                key_to_pairs[mk] = [pair]
+            elif pair not in bucket:
+                bucket.append(pair)
+        if not key_to_pairs:
             return {}
         now = time.time()
-        all_keys = list(key_to_pair)
+        all_keys = list(key_to_pairs)
         out: dict[tuple[str, str | None], VerifyResult] = {}
         for i in range(0, len(all_keys), 500):
             chunk = all_keys[i : i + 500]
@@ -264,9 +330,9 @@ class VerifyCache:
                     st = Status(status)
                 except ValueError:
                     continue
-                pair = key_to_pair.get(raw_key)
-                if pair is not None:
-                    out[pair] = VerifyResult(
+                pairs = key_to_pairs.get(raw_key)
+                if pairs:
+                    res = VerifyResult(
                         status=st,
                         errno=errno,
                         method=f"cache:{method or ''}".rstrip(":"),
@@ -276,6 +342,9 @@ class VerifyCache:
                         title_hint=title_hint,
                         size_hint=size_hint,
                     )
+                    out[pairs[0]] = res
+                    for pair in pairs[1:]:
+                        out[pair] = res.fast_clone()
         return out
 
     def put(self, surl: str, result: VerifyResult, pwd: str | None = None) -> None:
@@ -317,12 +386,32 @@ class VerifyCache:
             (dead_key(key), result.status.value, result.errno, result.note, time.time()),
         )
         self.conn.commit()
+        _bump_dead_cache_gen()
 
     def is_dead(self, key: str) -> bool:
         return (
             self.conn.execute("SELECT 1 FROM dead_links WHERE key = ?", (dead_key(key),)).fetchone()
             is not None
         )
+
+    def dead_keys(self, keys) -> set[str]:
+        """复用已打开连接批量查询 keys 中的永久死链，单次 IN 查询替代 N 次往返。"""
+        raw_keys = [k for k in dict.fromkeys(keys) if k]
+        if not raw_keys:
+            return set()
+        norm_to_orig: dict[str, list[str]] = {}
+        for k in raw_keys:
+            norm_to_orig.setdefault(dead_key(k), []).append(k)
+        norm_list = list(norm_to_orig)
+        found: set[str] = set()
+        for i in range(0, len(norm_list), 500):
+            chunk = norm_list[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            for (dk,) in self.conn.execute(
+                f"SELECT key FROM dead_links WHERE key IN ({marks})", chunk
+            ):
+                found.update(norm_to_orig.get(dk, ()))
+        return found
 
     def clear_dead(self, key: str | None = None) -> int:
         """撤销死链标记：给 key 只撤一条，不给则清空（验活规则出错时的后悔药）。"""
@@ -331,6 +420,7 @@ class VerifyCache:
         else:
             cur = self.conn.execute("DELETE FROM dead_links")
         self.conn.commit()
+        _bump_dead_cache_gen()
         return max(0, cur.rowcount)
 
     def dead_summary(self, limit: int = 50) -> dict:
@@ -489,6 +579,7 @@ class VerifyCache:
         else:
             cur = self.conn.execute("DELETE FROM search_log")
         self.conn.commit()
+        _bump_dead_cache_gen()
         return max(0, cur.rowcount)
 
     def popular_keywords(

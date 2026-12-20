@@ -13,7 +13,7 @@ import urllib.request
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import click
 import typer
@@ -23,23 +23,6 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from ..core.models import PanType, Resource, Status
-from ..parsing.normalize import detect_pan_type, looks_like_share
-from ..search.pipeline import build_adapters, search as run_search
-from ..verify import pool as verify_pool
-from ..verify.batch import (
-    BatchReport,
-    Collected,
-    build_batch,
-    collect_hits,
-    remark,
-    summarize,
-    to_export_item,
-    to_export_row,
-    verify_batch,
-    was_cached,
-)
-from ..verify.cache import VerifyCache
 from .render import (
     STATUS_STYLE,
     build_json_payload,
@@ -56,8 +39,43 @@ from .render import (
     truncate,
 )
 
-_DEAD_STATUSES = frozenset({Status.DEAD, Status.NOT_FOUND})
-_UNKNOWN_STATUSES = frozenset({Status.UNSUPPORTED, Status.UNKNOWN, Status.UNCHECKED})
+if TYPE_CHECKING:
+    from ..core.models import Resource
+    from ..verify.batch import BatchReport
+
+_DEAD_STATUSES = frozenset({"dead", "not_found"})
+_UNKNOWN_STATUSES = frozenset({"unsupported", "unknown", "unchecked"})
+
+
+def __getattr__(name: str):
+    if name == "run_search":
+        from ..search.pipeline import search as run_search
+
+        globals()["run_search"] = run_search
+        return run_search
+    if name == "build_adapters":
+        from ..search.pipeline import build_adapters
+
+        globals()["build_adapters"] = build_adapters
+        return build_adapters
+    if name == "VerifyCache":
+        from ..verify.cache import VerifyCache
+
+        globals()["VerifyCache"] = VerifyCache
+        return VerifyCache
+    if name == "verify_pool":
+        from ..verify import pool as verify_pool
+
+        globals()["verify_pool"] = verify_pool
+        return verify_pool
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve(name: str):
+    val = globals().get(name)
+    if val is None:
+        val = __getattr__(name)
+    return val
 
 
 def browser_url(host: str, port: int) -> str:
@@ -101,6 +119,9 @@ def _looks_like_url_arg(token: str) -> bool:
         return True
     if "/" not in token:
         return False
+    from ..core.models import PanType
+    from ..parsing.normalize import detect_pan_type, looks_like_share
+
     probe = f"https://{token}"
     pan_type = detect_pan_type(probe)
     return pan_type is not PanType.OTHER and looks_like_share(pan_type, probe)
@@ -189,6 +210,8 @@ def _compute_batch_exit_code(resources: list[Resource], unrecognised: list[str])
 
 
 def _write_verify_csv(path: Path, resources: list[Resource]) -> None:
+    from ..verify.batch import to_export_row
+
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = [{k: csv_safe(v) for k, v in to_export_row(res).items()} for res in resources]
     fieldnames = (
@@ -204,6 +227,9 @@ def _write_verify_csv(path: Path, resources: list[Resource]) -> None:
 
 def _verify_single(url: str, pwd: Optional[str], no_cache: bool) -> None:
     """单条校验：保持输出格式、title_hint/size_hint 提示与退出码（0/1/2/3）。"""
+    from ..core.models import Status
+    from ..verify.batch import build_batch, collect_hits, verify_batch
+
     got = collect_hits(url, source_name="cli")
     if pwd:
         for hit in got.hits:
@@ -216,9 +242,10 @@ def _verify_single(url: str, pwd: Optional[str], no_cache: bool) -> None:
         raise typer.Exit(1)
 
     target = built[0]
+    pool_mod = _resolve("verify_pool")
 
     async def _run() -> BatchReport:
-        async with verify_pool.VerifierPool() as pool:
+        async with pool_mod.VerifierPool() as pool:
             return await verify_batch([target], pool, use_cache=not no_cache)
 
     asyncio.run(_run())
@@ -262,6 +289,17 @@ def _verify_batch_cli(
     csv_out: Optional[Path],
 ) -> None:
     """批量校验：表格 + 汇总；--alive-only 时 stdout 只留存活链接，--json(无路径/-) 时输出纯净 JSON。"""
+    from ..verify.batch import (
+        Collected,
+        build_batch,
+        collect_hits,
+        remark,
+        summarize,
+        to_export_item,
+        verify_batch,
+        was_cached,
+    )
+
     out = err_console if (alive_only or json_stdout) else console
     collected = Collected()
     for raw in urls:
@@ -310,8 +348,10 @@ def _verify_batch_cli(
                 )
         raise typer.Exit(1)
 
+    pool_mod = _resolve("verify_pool")
+
     async def _run(on_progress=None) -> BatchReport:
-        async with verify_pool.VerifierPool() as pool:
+        async with pool_mod.VerifierPool() as pool:
             return await verify_batch(
                 resources,
                 pool,
@@ -468,8 +508,10 @@ def register(app: typer.Typer) -> None:
         sources_list = [s.strip() for s in source.split(",") if s.strip()] if source else None
         json_stdout = json_out == "-"
 
+        search_fn = _resolve("run_search")
+
         async def _do_search():
-            return await run_search(
+            return await search_fn(
                 keyword,
                 types=types,
                 source_names=sources_list,
@@ -490,7 +532,7 @@ def register(app: typer.Typer) -> None:
 
         resources = outcome.resources[:limit] if limit > 0 else list(outcome.resources)
 
-        cache = VerifyCache()
+        cache = _resolve("VerifyCache")()
         try:
             cache.log_search(keyword, len(outcome.resources), outcome.alive_count)
         finally:
@@ -628,7 +670,7 @@ def register(app: typer.Typer) -> None:
     @app.command()
     def stats() -> None:
         """查看本地缓存与历史搜索统计。"""
-        with VerifyCache() as cache:
+        with _resolve("VerifyCache")() as cache:
             info = cache.stats()
             recent = cache.recent_searches(limit=20)
 
@@ -707,7 +749,7 @@ def register(app: typer.Typer) -> None:
         table.add_column("数据源")
         table.add_column("类型")
         table.add_column("权重", justify="right")
-        for adapter in build_adapters():
+        for adapter in _resolve("build_adapters")():
             table.add_row(escape(adapter.name), escape(adapter.kind), f"{adapter.weight:g}")
         console.print(table)
 

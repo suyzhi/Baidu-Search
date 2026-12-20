@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import html as html_mod
 import re
+from bisect import bisect_right
 from datetime import datetime
+from functools import lru_cache
 
 from ..core.models import PanType, RawHit
-from .query import normalize_text, query_terms, subject_terms
+from .query import normalize_text, normalize_text_uncached, query_terms, subject_terms
 from .normalize import (
     BARE_PAN_RE,
     BARE_PWD_RE,
@@ -25,7 +27,6 @@ from .normalize import (
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t\u00a0]+")
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
-_TERM_SPLIT = re.compile(r"[\s,，、/|·]+")
 # 磁力/电驴/直链/海外云盘不存在 4 位网盘提取码，不得参与提取码配对
 _NO_PWD_TYPES = frozenset({
     PanType.MAGNET, PanType.ED2K, PanType.DIRECT,
@@ -33,6 +34,39 @@ _NO_PWD_TYPES = frozenset({
 })
 # 裸括号候选只允许紧贴链接右侧出现，绝不往前去吃电影年份 / 格式标签
 _BARE_PWD_MAX_DIST = 25
+
+
+@lru_cache(maxsize=1024)
+def _excerpt_norm_terms(keyword: str) -> tuple[str, ...]:
+    if not keyword:
+        return ()
+    terms = subject_terms(keyword) or query_terms(keyword)
+    return tuple(nt for t in terms if (nt := normalize_text(t)))
+
+
+def map_norm_offset(flat: str, norm_flat: str, found: int, norm_term: str) -> int:
+    """将 normalize_text(flat) 中的命中下标 found 精确映射回 flat 中的原串下标。
+
+    全程绕过全局 normalize_text/_t2s LRU 缓存避免污染；既处理不可见字符删减与 NFKC 膨胀，
+    也防止前膨胀+后删减导致的等长错位及重复词误命中。
+    """
+    if not flat:
+        return 0
+    end_idx = found + len(norm_term)
+    if len(norm_flat) == len(flat) and 0 <= found < len(flat) and end_idx <= len(flat):
+        if (
+            normalize_text_uncached(flat[found:end_idx]) == norm_term
+            and len(normalize_text_uncached(flat[:end_idx])) == end_idx
+        ):
+            return found
+    lo, hi = 0, len(flat)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(normalize_text_uncached(flat[:mid])) <= found:
+            lo = mid + 1
+        else:
+            hi = mid
+    return min(max(0, lo - 1), len(flat) - 1)
 
 
 def excerpt(text: str | None, keyword: str | None, width: int = 90) -> str:
@@ -43,41 +77,38 @@ def excerpt(text: str | None, keyword: str | None, width: int = 90) -> str:
     「Re：从零开始的异世界生活…」，而匹配词其实在消息后段）。
     这里围绕第一个命中词取片段，让人一眼看出"为什么这条相关"。
     """
-    if not text:
+    if not text or width <= 0:
         return ""
     flat = " ".join(str(text).split())
     if len(flat) <= width:
         return flat
 
-    terms = subject_terms(keyword or "") or query_terms(keyword or "")
+    norm_terms = _excerpt_norm_terms(keyword or "")
     # 按查询顺序找：第一个词是主题词，优先用它定位。
     # 不能取"最早出现"的那个词 —— 「沙丘 2」的 "2" 会在 "2026" 里就命中，
     # 结果又把片段拉回开头，等于没修。
+    flat_low: str | None = None
     norm_flat: str | None = None
     pos = -1
-    for term in terms:
-        norm_term = normalize_text(term)
-        if not norm_term:
-            continue
-        found = flat.lower().find(norm_term)
+    for norm_term in norm_terms:
+        if norm_term.isascii():
+            if flat_low is None:
+                flat_low = flat.lower()
+            found = flat_low.find(norm_term) if len(flat_low) == len(flat) else -1
+        else:
+            found = flat.find(norm_term)
+            if found < 0 and any(ch.isascii() and ch.isalpha() for ch in norm_term):
+                if flat_low is None:
+                    flat_low = flat.lower()
+                found = flat_low.find(norm_term) if len(flat_low) == len(flat) else -1
         if found >= 0:
             pos = found
             break
         if norm_flat is None:
-            norm_flat = normalize_text(flat)
+            norm_flat = normalize_text(flat) if len(flat) <= 512 else normalize_text_uncached(flat)
         found = norm_flat.find(norm_term)
         if found >= 0:
-            if len(norm_flat) == len(flat):
-                pos = found
-            else:
-                lo, hi = 0, len(flat)
-                while lo < hi:
-                    mid = (lo + hi) // 2
-                    if len(normalize_text(flat[:mid])) < found:
-                        lo = mid + 1
-                    else:
-                        hi = mid
-                pos = lo
+            pos = map_norm_offset(flat, norm_flat, found, norm_term)
             break
 
     if pos < 0:
@@ -178,38 +209,59 @@ def extract_from_text(
         )
         spans.append((start, end))
 
-    # http(s) 链接
-    for m in URL_RE.finditer(text):
-        add_link(m.start(), m.end(), html_mod.unescape(m.group(0).rstrip("。，、；;!！?？'\"")))
+    if not text:
+        return []
+    # http(s) 链接（URL_RE 仅匹配小写 http/https）
+    if "http" in text:
+        for m in URL_RE.finditer(text):
+            add_link(m.start(), m.end(), html_mod.unescape(m.group(0).rstrip("。，、；;!！?？'\"")))
 
+    low_text: str | None = None
     # 磁力链接（VST 音源 / 软件 / 影视大量走磁力，且它没有 http:// 前缀）
-    for m in MAGNET_RE.finditer(text):
-        add_link(m.start(), m.end(), html_mod.unescape(m.group(0)))
+    if "magnet:" in text or (("t:" in text or "T:" in text) and "magnet:" in (low_text := text.lower())):
+        for m in MAGNET_RE.finditer(text):
+            add_link(m.start(), m.end(), html_mod.unescape(m.group(0)))
 
     # 电驴链接（ed2k://|file|...|size|hash|/）
-    if "ed2k://" in text.lower():
+    if "ed2k://" in text or (
+        ("k://" in text or "K://" in text)
+        and "ed2k://" in (low_text if low_text is not None else (low_text := text.lower()))
+    ):
         for m in ED2K_RE.finditer(text):
             add_link(m.start(), m.end(), html_mod.unescape(m.group(0)))
 
     # 裸域名形态的网盘链接（"pan.baidu.com/s/xxx"）—— 补上 http:// 再走同一条路。
     # 跳过已被上面 http 链接覆盖的区间，避免同一条链接被抽两次。
-    def _covered(pos: int) -> bool:
-        return any(s <= pos < e for s, e in spans)
+    if "." in text and "/" in text:
+        def _covered(pos: int) -> bool:
+            return any(s <= pos < e for s, e in spans)
 
-    for m in BARE_PAN_RE.finditer(text):
-        if _covered(m.start(1)):
-            continue
-        raw = html_mod.unescape(m.group(1)).rstrip("。，、；;!！?？'\"")
-        add_link(m.start(1), m.start(1) + len(raw), "https://" + raw)
+        for m in BARE_PAN_RE.finditer(text):
+            if _covered(m.start(1)):
+                continue
+            raw = html_mod.unescape(m.group(1)).rstrip("。，、；;!！?？'\"")
+            add_link(m.start(1), m.start(1) + len(raw), "https://" + raw)
 
     if not links:
         return []
 
     links.sort(key=lambda lk: lk["start"])
-    occupied = spans          # 链接占用的区间（提取码落在其中 = URL 自带的，跳过）
+    occupied = sorted(spans)          # 链接占用的区间（提取码落在其中 = URL 自带的，跳过）
+    if len(occupied) > 8:
+        occ_starts = [s for s, _ in occupied]
+        occ_max_end: list[int] = []
+        cur_max = -1
+        for _, e in occupied:
+            if e > cur_max:
+                cur_max = e
+            occ_max_end.append(cur_max)
 
-    def inside_link(pos: int) -> bool:
-        return any(s <= pos < e for s, e in occupied)
+        def inside_link(pos: int) -> bool:
+            idx = bisect_right(occ_starts, pos) - 1
+            return idx >= 0 and pos < occ_max_end[idx]
+    else:
+        def inside_link(pos: int) -> bool:
+            return any(s <= pos < e for s, e in occupied)
 
     # ---- 第 1 遍（续）：找提取码候选，显式关键词优先级 0，裸括号优先级 1 ----
     # 排除落在链接内部的（URL 自带），并按值区间去重：显式 "提取码(abcd)" 压制同位置的裸 "(abcd)"，
@@ -281,7 +333,7 @@ def extract_from_text(
             if lk["pwd"] and not first.pwd:
                 first.pwd = lk["pwd"]
             continue
-        hit = RawHit(
+        hit = RawHit.fast_construct(
             source=source,
             kind=kind,
             url=lk["url"],

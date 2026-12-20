@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -96,12 +97,44 @@ async def lifespan(_app: FastAPI):
             _shared_cache = None
 
 
+class _StreamingSafeGZipMiddleware:
+    """对 JSON / HTML / 静态资源启用 GZip 压缩（4~7x 省流量），同时放行 NDJSON 流式接口以保证首帧零缓冲。"""
+
+    def __init__(self, asgi_app, *, minimum_size: int = 512, compresslevel: int = 5):
+        self._raw_app = asgi_app
+        self._gzip_app = GZipMiddleware(
+            asgi_app, minimum_size=minimum_size, compresslevel=compresslevel
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if path == "/api/search/stream":
+                await self._raw_app(scope, receive, send)
+                return
+            if path.startswith("/static/"):
+                async def send_with_cache(message):
+                    if message.get("type") == "http.response.start" and message.get("status") in (200, 304):
+                        headers = list(message.get("headers") or [])
+                        if not any(k.lower() == b"cache-control" for k, _ in headers):
+                            # 配合 StaticFiles 自带 ETag / Last-Modified 做 304 瞬时协商缓存，
+                            # 既避免重复传文件，又保证升级 app.js/styles.css 后立即生效绝不陈旧 24h。
+                            headers.append((b"cache-control", b"public, max-age=0, must-revalidate"))
+                        message = {**message, "headers": headers}
+                    await send(message)
+
+                await self._gzip_app(scope, receive, send_with_cache)
+                return
+        await self._gzip_app(scope, receive, send)
+
+
 app = FastAPI(
     title="pansearch",
     description="全网网盘资源搜索器",
     docs_url="/docs",
     lifespan=lifespan,
 )
+app.add_middleware(_StreamingSafeGZipMiddleware, minimum_size=512, compresslevel=5)
 
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

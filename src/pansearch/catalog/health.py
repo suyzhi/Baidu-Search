@@ -79,6 +79,11 @@ class SiteHealth:
             logger.warning("站点健康度库开启 WAL 失败（path=%s）：%s", self.path, exc)
         self.conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        try:
+            self.conn.execute("PRAGMA cache_size=-2048")
+            self.conn.execute("PRAGMA temp_store=MEMORY")
+        except sqlite3.Error:
+            pass
 
     def _migrate(self) -> None:
         cols = {row[1] for row in self.conn.execute("PRAGMA table_info(site_health)")}

@@ -24,9 +24,9 @@ from pathlib import Path
 
 import httpx
 
-from ..core.http import DEFAULT_UA
+from ..core.http import DEFAULT_UA, default_ssl_context
 from ..parsing.routing import classify
-from .parser import DEFAULT_CHANNELS_FILE, load_channels, parse_channel_page
+from .parser import DEFAULT_CHANNELS_FILE, invalidate_channels_cache, load_channels, parse_channel_page
 
 UA = DEFAULT_UA
 
@@ -154,6 +154,7 @@ async def verify_many(
     result = HarvestResult()
     async with httpx.AsyncClient(
         follow_redirects=True, http2=True, timeout=15,
+        verify=default_ssl_context(),
         headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"},
     ) as client:
         async def one(channel: str) -> None:
@@ -193,6 +194,7 @@ def append_channels(hits: list[ChannelHit], path: str | Path | None = None) -> P
         lines.extend(sorted(chans))
     with file.open("a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+    invalidate_channels_cache(file)
     return file
 
 

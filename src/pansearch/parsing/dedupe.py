@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 
 from ..core.models import PanType, RawHit, Resource
 from .normalize import (
-    detect_pan_type,
     fast_classify_url,
     normalize_url,
     parse_baidu,
@@ -48,44 +47,48 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
     """按分享指纹合并，保留全部来源信息（单次 URL 拆解快路径）。"""
     buckets: dict[str, Resource] = {}
     ranks: dict[str, dict[str, float]] = {}
+    _fast_classify = fast_classify_url
+    _fast_construct = Resource.fast_construct
+    _OTHER = PanType.OTHER
+    _BAIDU = PanType.BAIDU
+    _DIRECT = PanType.DIRECT
+    _NO_PWD = _NO_PWD_TYPES
+    _UTC = timezone.utc
 
     for hit in hits:
         url = hit.url
-        pan_type, surl, key, norm_url = fast_classify_url(url)
-        if pan_type is PanType.OTHER:
+        pan_type, surl, key, norm_url = _fast_classify(url)
+        if pan_type is _OTHER:
             parsed = safe_urlsplit(url)
             if hit.kind == "api" and parsed.scheme.lower() in ("http", "https") and parsed.netloc:
-                pan_type = PanType.DIRECT
+                pan_type = _DIRECT
             else:
                 continue
         pwd = hit.pwd
         if key is None:
-            if not pwd and pan_type not in _NO_PWD_TYPES:
+            if not pwd and pan_type not in _NO_PWD:
                 if "?" in url or "#" in url or "&" in url or "%" in url or not url.isascii():
                     pwd = pwd_from_url(url)
-            if pan_type is PanType.BAIDU:
+            if pan_type is _BAIDU:
                 surl, _ = parse_baidu(url)
             key = resource_key(pan_type, url, surl)
 
         # 同一来源转发/补搜命中只取最佳名次，不能伪装成独立来源叠加。
-        contributions = ranks.get(key)
-        if contributions is None:
-            contributions = {}
-            ranks[key] = contributions
         rank = hit.rank
         rrf_val = 0.0 if (rank is None or rank < 0) else 1.0 / (60.0 + rank)
         source = hit.source
-        prev_rrf = contributions.get(source)
-        if prev_rrf is None or rrf_val > prev_rrf:
-            contributions[source] = rrf_val
         res = buckets.get(key)
 
         if res is None:
+            ranks[key] = {source: rrf_val}
             title = hit.title
             query = hit.query
             relaxed = hit.relaxed
             origin = hit.origin
-            buckets[key] = Resource.fast_construct(
+            shared_at = hit.shared_at
+            if shared_at is not None and shared_at.tzinfo is None:
+                shared_at = shared_at.replace(tzinfo=_UTC)
+            buckets[key] = _fast_construct(
                 key=key,
                 pan_type=pan_type,
                 url=norm_url if norm_url is not None else normalize_url(pan_type, url, surl, pwd),
@@ -94,7 +97,7 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
                 title=title,
                 titles=[title] if title else [],
                 size=hit.size,
-                shared_at=_norm_dt(hit.shared_at),
+                shared_at=shared_at,
                 sources=[source],
                 kinds=[hit.kind],
                 origins=[origin] if origin else [],
@@ -106,10 +109,18 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
             )
             continue
 
-        # 合并（直接写 __dict__ 避免 Pydantic __setattr__ 热循环开销）
+        # 合并（直接写 __dict__ 避免 Pydantic __setattr__ 热循环开销 + O(1) 增量 RRF）
         d = res.__dict__
         d["hit_count"] += 1
-        d["rrf"] = sum(contributions.values())
+        contributions = ranks[key]
+        prev_rrf = contributions.get(source)
+        if prev_rrf is None:
+            contributions[source] = rrf_val
+            if rrf_val:
+                d["rrf"] += rrf_val
+        elif rrf_val > prev_rrf:
+            contributions[source] = rrf_val
+            d["rrf"] += rrf_val - prev_rrf
         query = hit.query
         relaxed = hit.relaxed
         if query and not relaxed:
@@ -131,9 +142,11 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
                 d["title"] = title
         if hit.size and not d["size"]:
             d["size"] = hit.size
-        shared_at = _norm_dt(hit.shared_at)
+        shared_at = hit.shared_at
         if shared_at is not None:
-            cur_at = _norm_dt(d["shared_at"])
+            if shared_at.tzinfo is None:
+                shared_at = shared_at.replace(tzinfo=_UTC)
+            cur_at = d["shared_at"]
             if cur_at is None or shared_at < cur_at:
                 d["shared_at"] = shared_at
         sources = d["sources"]

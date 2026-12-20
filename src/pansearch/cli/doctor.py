@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
 
 import typer
 from rich import box
@@ -10,8 +11,19 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from ..ops.doctor import DoctorCheck, run_doctor
 from .render import console, truncate
+
+if TYPE_CHECKING:
+    from ..ops.doctor import DoctorCheck
+
+
+def __getattr__(name: str):
+    if name == "run_doctor":
+        from ..ops.doctor import run_doctor
+
+        globals()["run_doctor"] = run_doctor
+        return run_doctor
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _STATUS_BADGE = {
     "ok": "[bold green]OK[/bold green]",
@@ -76,14 +88,19 @@ def register(app: typer.Typer) -> None:
         json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON 诊断报告"),
     ) -> None:
         """全面只读诊断数据库、配置、定时任务与资产健康状态。"""
+        fn = globals().get("run_doctor")
+        if fn is None:
+            from ..ops.doctor import run_doctor as fn
+
+            globals()["run_doctor"] = fn
         if json_out:
-            report = run_doctor(live=live, integrity=integrity)
+            report = fn(live=live, integrity=integrity)
             typer.echo(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
             if report.exit_code != 0:
                 raise typer.Exit(report.exit_code)
             return
 
-        report = run_doctor(live=live, integrity=integrity)
+        report = fn(live=live, integrity=integrity)
         badge = _STATUS_BADGE.get(report.status, escape(report.status.upper()))
         border = _BORDER_STYLE.get(report.status, "cyan")
         console.print(

@@ -13,12 +13,43 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from ..index.crawler import ensure_index
-from ..index.parser import load_channels
-from ..index.store import TgIndex
-from ..ops.sweep import run_sweep
-from ..verify.cache import VerifyCache
 from .render import console
+
+
+def __getattr__(name: str):
+    if name == "ensure_index":
+        from ..index.crawler import ensure_index
+
+        globals()["ensure_index"] = ensure_index
+        return ensure_index
+    if name == "load_channels":
+        from ..index.parser import load_channels
+
+        globals()["load_channels"] = load_channels
+        return load_channels
+    if name == "TgIndex":
+        from ..index.store import TgIndex
+
+        globals()["TgIndex"] = TgIndex
+        return TgIndex
+    if name == "run_sweep":
+        from ..ops.sweep import run_sweep
+
+        globals()["run_sweep"] = run_sweep
+        return run_sweep
+    if name == "VerifyCache":
+        from ..verify.cache import VerifyCache
+
+        globals()["VerifyCache"] = VerifyCache
+        return VerifyCache
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve(name: str):
+    val = globals().get(name)
+    if val is None:
+        val = __getattr__(name)
+    return val
 
 index_app = typer.Typer(help="Telegram 频道索引：越挖越全，之后检索毫秒级")
 
@@ -55,7 +86,7 @@ def index_crawl(
     concurrency: int = typer.Option(12, "--concurrency", "-c", help="并发抓取数"),
 ) -> None:
     """抓取 TG 频道消息进本地索引。"""
-    channels = load_channels()
+    channels = _resolve("load_channels")()
     if not channels:
         console.print("[red]config/tg_channels.txt 为空[/red]")
         raise typer.Exit(1)
@@ -63,7 +94,7 @@ def index_crawl(
     mode = "向历史深挖" if deepen else "抓取最新"
     console.print(f"[cyan]{mode}：{len(channels)} 个频道 × {pages} 页…[/cyan]")
     with console.status("[cyan]抓取中…[/cyan]"):
-        stats = asyncio.run(ensure_index(pages=pages, deepen=deepen, concurrency=concurrency))
+        stats = asyncio.run(_resolve("ensure_index")(pages=pages, deepen=deepen, concurrency=concurrency))
 
     if "error" in stats:
         console.print(f"[red]{escape(str(stats['error']))}[/red]")
@@ -92,7 +123,7 @@ def index_sweep(
 ) -> None:
     """死链巡检：热门搜索词在本地索引里排前面的链接，没验过的先验，失效的永久记下。"""
     with console.status("[cyan]巡检中…[/cyan]"):
-        rep = asyncio.run(run_sweep(limit=limit, daily_cap=daily_cap, budget=budget))
+        rep = asyncio.run(_resolve("run_sweep")(limit=limit, daily_cap=daily_cap, budget=budget))
     if rep.get("skipped"):
         console.print(f"[yellow]跳过：{escape(str(rep['skipped']))}[/yellow]")
         return
@@ -116,7 +147,7 @@ def index_dead(
     if clear and not key:
         _confirm_destructive("将清空全部永久死链记录，确认继续？", yes=yes)
 
-    with VerifyCache() as cache:
+    with _resolve("VerifyCache")() as cache:
         if clear or key:
             n = cache.clear_dead(key)
             console.print(f"[green]已撤销 {n} 条死链标记[/green]")
@@ -147,7 +178,7 @@ def index_compact(
     prompt += "，确认继续？"
     _confirm_destructive(prompt, yes=yes)
 
-    with TgIndex() as index:
+    with _resolve("TgIndex")() as index:
         with console.status("[cyan]清理无链接消息正文…[/cyan]"):
             info = index.compact(vacuum=vacuum)
     console.print(
@@ -159,7 +190,7 @@ def index_compact(
 @index_app.command("build-fts")
 def index_build_fts() -> None:
     """建立/重建 FTS5 全文索引（CJK bigram）。"""
-    with TgIndex() as index:
+    with _resolve("TgIndex")() as index:
         if index.fts_ready():
             console.print("[cyan]FTS 索引已存在，将重建以纳入全部历史消息…[/cyan]")
         with console.status("[cyan]正在回填 tokens 并重建倒排索引（需要一两分钟）…[/cyan]"):
@@ -175,7 +206,7 @@ def index_optimize(
     rebuild: bool = typer.Option(False, "--rebuild", help="强制从现有 tokens 重建 FTS5（消除全部幽灵文档）"),
 ) -> None:
     """清理 FTS5 幽灵文档并合并倒排分片（纯 SQLite 内部操作，大幅提速）。"""
-    with TgIndex() as index:
+    with _resolve("TgIndex")() as index:
         with console.status("[cyan]正在优化 FTS5 倒排索引…[/cyan]"):
             info = index.optimize_fts(rebuild=True if rebuild else None)
     b, a = info["before"], info["after"]
@@ -190,7 +221,7 @@ def index_optimize(
 @index_app.command("backfill-links")
 def index_backfill_links() -> None:
     """按最新网盘/在线文档/海外云盘/电驴识别规则回填存量消息链接（不重建 FTS5）。"""
-    with TgIndex() as index:
+    with _resolve("TgIndex")() as index:
         with console.status("[cyan]正在回填历史消息链接…[/cyan]"):
             info = index.backfill_links()
     console.print(
@@ -207,9 +238,9 @@ def index_stats(
     limit: int = typer.Option(25, "--limit", "-n", min=0, help="频道明细最多显示多少行（0 = 全部）"),
 ) -> None:
     """查看 TG 索引覆盖情况（只读模式，不阻塞后台写入）。"""
-    total_channels = len(load_channels())
+    total_channels = len(_resolve("load_channels")())
     try:
-        index = TgIndex(read_only=True)
+        index = _resolve("TgIndex")(read_only=True)
     except FileNotFoundError:
         console.print(
             "[yellow]TG 索引库尚未初始化（运行 pansearch index crawl 建立索引）[/yellow]"

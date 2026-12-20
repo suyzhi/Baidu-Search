@@ -69,6 +69,44 @@ def popular_keywords(
     return [kw for kw, _cnt in pairs if str(kw).strip()]
 
 
+_REAL_VERIFIER_POOL = VerifierPool
+_DEFAULT_CACHE_IS_DEAD = VerifyCache.is_dead
+_DEFAULT_CACHE_DEAD_KEYS = VerifyCache.dead_keys
+
+
+def _prefetch_dead_and_cached(
+    pool: VerifierPool, queues: list[list[Resource]]
+) -> tuple[set[str] | None, bool, dict[tuple[str, str | None], object]]:
+    """批量预取死链集合与已缓存键集合，同时完整尊重 VerifierPool/VerifyCache 的覆写与 monkeypatch。"""
+    cache = getattr(pool, "cache", None)
+    all_res = [r for q in queues for r in q if pool.supports(r.pan_type)]
+    all_keys = [r.key for r in all_res]
+
+    dead_set: set[str] | None = None
+    dead_keys_fn = getattr(cache, "dead_keys", None)
+    can_batch_dead = callable(dead_keys_fn) and not (
+        isinstance(cache, VerifyCache)
+        and type(cache).is_dead is not _DEFAULT_CACHE_IS_DEAD
+        and type(cache).dead_keys is _DEFAULT_CACHE_DEAD_KEYS
+    )
+    if can_batch_dead:
+        dead_set = dead_keys_fn(all_keys)
+    elif not callable(getattr(cache, "is_dead", None)):
+        dead_set = dead_subset(all_keys, getattr(cache, "path", None))
+
+    use_batch_cache = isinstance(pool, _REAL_VERIFIER_POOL) and pool._can_batch_cache()
+    batch_cached: dict[tuple[str, str | None], object] = {}
+    if use_batch_cache and all_res:
+        pairs = [
+            (ckey, r.pwd)
+            for r in all_res
+            if (ckey := (r.surl if r.pan_type.value == "baidu" else r.key))
+        ]
+        if pairs:
+            batch_cached = cache.get_many(pairs)
+    return dead_set, use_batch_cache, batch_cached
+
+
 def _is_known_dead(pool: VerifierPool, res: Resource, fallback_dead: set[str] | None = None) -> bool:
     """优先复用已打开的 pool.cache，避免每词重复开关 SQLite 连接。"""
     cache = getattr(pool, "cache", None)
@@ -121,12 +159,7 @@ def sweep_candidates(
         if own:
             index.close()
 
-    cache = getattr(pool, "cache", None)
-    has_is_dead = callable(getattr(cache, "is_dead", None))
-    fallback_dead: set[str] | None = None
-    if not has_is_dead:
-        all_keys = [r.key for q in queues for r in q]
-        fallback_dead = dead_subset(all_keys, getattr(cache, "path", None))
+    dead_set, use_batch_cache, batch_cached = _prefetch_dead_and_cached(pool, queues)
 
     cursors = [0] * len(queues)
     active = list(range(len(queues)))
@@ -145,10 +178,17 @@ def sweep_candidates(
                     continue
                 if not pool.supports(res.pan_type):
                     continue
-                if _is_known_dead(pool, res, fallback_dead):
+                if dead_set is not None:
+                    if res.key in dead_set:
+                        continue
+                elif _is_known_dead(pool, res):
                     continue
                 seen_keys.add(res.key)
-                if pool.cached_result(res) is not None:
+                if use_batch_cache:
+                    ckey = res.surl if res.pan_type.value == "baidu" else res.key
+                    if ckey and (ckey, res.pwd) in batch_cached:
+                        continue
+                elif pool.cached_result(res) is not None:
                     continue
                 picked.append(res)
                 added = True
@@ -168,9 +208,9 @@ def _recent_high_yield_tg_candidates(
     index: TgIndex | None = None,
     seen: set[str] | None = None,
 ) -> list[Resource]:
-    """第 3 级兜底（上）：按高产出频道的 `(channel, msg_id DESC)` 索引取最新未验链接。
+    """第 3 级兜底（上）：按高产出频道的 `(channel, msg_id)` 主键索引取最新未验链接。
 
-    只读查询，严格走 `idx_tg_channel` 覆盖索引，绝不对 15GB `tg_messages` 做全表扫描。
+    复用只读 TgIndex 连接，绝不对 15GB `tg_messages` 做全表扫描。
     """
     if limit <= 0:
         return []
@@ -182,76 +222,37 @@ def _recent_high_yield_tg_candidates(
         except (FileNotFoundError, sqlite3.Error):
             return []
 
+    queues: list[list[Resource]] = []
     try:
         ch_state = index.channel_state()
-        db_path = Path(index.path)
+        ranked_channels = [
+            ch
+            for ch, st in sorted(
+                ch_state.items(),
+                key=lambda kv: (
+                    int(kv[1].get("link_count") or 0) > 0,
+                    float(kv[1].get("last_crawl") or 0.0),
+                    int(kv[1].get("link_count") or 0),
+                ),
+                reverse=True,
+            )
+            if int(st.get("link_count") or 0) > 0 or int(st.get("msg_count") or 0) > 0
+        ][:_FALLBACK_TOP_CHANNELS]
+        for rows in index.recent_channel_rows(
+            ranked_channels or None,
+            per_channel=_FALLBACK_MSGS_PER_CHANNEL,
+            max_channels=_FALLBACK_TOP_CHANNELS,
+        ):
+            res_list = build_resources(rows_to_hits(rows, ""))
+            if res_list:
+                queues.append(res_list)
+    except sqlite3.Error:
+        return []
     finally:
         if own:
             index.close()
 
-    if not db_path.exists():
-        return []
-
-    # 选出高产出频道（含链多、近来活跃），轮询抽取其最新消息
-    ranked_channels = [
-        ch
-        for ch, st in sorted(
-            ch_state.items(),
-            key=lambda kv: (
-                int(kv[1].get("link_count") or 0) > 0,
-                float(kv[1].get("last_crawl") or 0.0),
-                int(kv[1].get("link_count") or 0),
-            ),
-            reverse=True,
-        )
-        if int(st.get("link_count") or 0) > 0 or int(st.get("msg_count") or 0) > 0
-    ][:_FALLBACK_TOP_CHANNELS]
-
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    queues: list[list[Resource]] = []
-    try:
-        ro_db = sqlite3.connect(uri, uri=True, timeout=2.0)
-    except sqlite3.Error:
-        return []
-
-    try:
-        if not ranked_channels:
-            # 极小测试库可能只 upsert 过消息未 mark_channel：只取最近少量频道
-            ranked_channels = [
-                str(ch)
-                for (ch,) in ro_db.execute(
-                    "SELECT DISTINCT channel FROM tg_messages LIMIT ?",
-                    (_FALLBACK_TOP_CHANNELS,),
-                ).fetchall()
-            ]
-        for ch in ranked_channels:
-            rows = []
-            for channel, msg_id, posted_at, text, links_raw in ro_db.execute(
-                "SELECT channel, msg_id, posted_at, text, links FROM tg_messages"
-                " WHERE channel = ? AND links != '[]'"
-                " ORDER BY msg_id DESC LIMIT ?",
-                (ch, _FALLBACK_MSGS_PER_CHANNEL),
-            ).fetchall():
-                try:
-                    links = json.loads(links_raw) if links_raw else []
-                except ValueError:
-                    links = []
-                if links:
-                    rows.append({
-                        "channel": channel,
-                        "msg_id": msg_id,
-                        "posted_at": posted_at,
-                        "text": text,
-                        "links": links,
-                    })
-            if rows:
-                res_list = build_resources(rows_to_hits(rows, ""))
-                if res_list:
-                    queues.append(res_list)
-    except sqlite3.Error:
-        return []
-    finally:
-        ro_db.close()
+    dead_set, use_batch_cache, batch_cached = _prefetch_dead_and_cached(pool, queues)
 
     picked: list[Resource] = []
     seen_keys = seen if seen is not None else set()
@@ -270,10 +271,17 @@ def _recent_high_yield_tg_candidates(
                 pos += 1
                 if res.key in seen_keys or not pool.supports(res.pan_type):
                     continue
-                if _is_known_dead(pool, res):
+                if dead_set is not None:
+                    if res.key in dead_set:
+                        continue
+                elif _is_known_dead(pool, res):
                     continue
                 seen_keys.add(res.key)
-                if pool.cached_result(res) is not None:
+                if use_batch_cache:
+                    ckey = res.surl if res.pan_type.value == "baidu" else res.key
+                    if ckey and (ckey, res.pwd) in batch_cached:
+                        continue
+                elif pool.cached_result(res) is not None:
                     continue
                 picked.append(res)
                 added = True
