@@ -98,11 +98,13 @@ def capture_http_signals() -> Iterator[list[HttpSignal]]:
 def observe_http_response(
     resp: httpx.Response,
     limiter: RateLimiter | None = None,
+    *,
+    throttled_codes: tuple[int, ...] = (429, 403),
 ) -> HttpSignal:
     """分类 HTTP 响应、联动 RateLimiter AIMD，并将信号上报给当前任务收集器。"""
     code = int(resp.status_code)
     retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-    throttled = code in (429, 403)
+    throttled = code in throttled_codes
     server_error = code >= 500
     sig = HttpSignal(
         status_code=code,
@@ -250,8 +252,18 @@ class ServiceVerifier(ABC):
     def supports(self, pan_type: PanType) -> bool:
         return pan_type in self.pan_types
 
-    def _observe_response(self, resp: httpx.Response) -> HttpSignal:
-        return observe_http_response(resp, self.limiter)
+    def _observe_response(
+        self,
+        resp: httpx.Response,
+        *,
+        throttled_codes: tuple[int, ...] = (429, 403),
+    ) -> HttpSignal:
+        return observe_http_response(resp, self.limiter, throttled_codes=throttled_codes)
+
+    async def _acquire_limiter(self) -> None:
+        """多段验活（Stage 2/3 请求）前再次获取限速令牌，避免真实 QPS 翻倍触发 429/403。"""
+        if self.limiter is not None:
+            await self.limiter.acquire()
 
     @staticmethod
     def _status(

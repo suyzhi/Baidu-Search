@@ -16,7 +16,7 @@ _INITIAL_DEFAULT_DB = DEFAULT_DB
 _DEAD_STATUSES = (Status.DEAD.value, Status.NOT_FOUND.value)
 
 # 缓存语义版本：新增字段 / 改变判定逻辑时 +1，旧缓存自动失效
-CACHE_VERSION = 2
+CACHE_VERSION = 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS verify_cache (
@@ -164,6 +164,25 @@ class VerifyCache:
             self.conn.execute("ALTER TABLE verify_cache ADD COLUMN title_hint TEXT")
         if "size_hint" not in cols:
             self.conn.execute("ALTER TABLE verify_cache ADD COLUMN size_hint TEXT")
+        # 历史规则误把夸克 41008（需要提取码）判成 dead、以及天翼/移动尾随中文访问码脏键写入永久死链表，幂等自愈
+        self.conn.execute(
+            "DELETE FROM dead_links WHERE key LIKE 'quark:%' AND errno = 41008"
+        )
+        self.conn.execute(
+            "DELETE FROM dead_links WHERE key LIKE 'tianyi:%（%' OR key LIKE 'tianyi:%EF%BC%88%' OR key LIKE 'tianyi:%(%'"
+        )
+        self.conn.execute(
+            "DELETE FROM dead_links WHERE key LIKE 'mobile:%（%' OR key LIKE 'mobile:%EF%BC%88%' OR key LIKE 'mobile:%(%'"
+        )
+        # 旧 _is_past_timestamp 误把天翼有效天数(1/7/30/2100)判过期写进 dead_links：
+        # 仅在从旧版库（PRAGMA user_version < 5）升级时一次性清理，避免后续重开库误删新写入的真实过期天翼链接。
+        ver_row = self.conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(ver_row[0]) if ver_row and ver_row[0] is not None else 0
+        if user_version < 5:
+            self.conn.execute(
+                "DELETE FROM dead_links WHERE key LIKE 'tianyi:%' AND errno = 200 AND note = '分享链接已过期'"
+            )
+            self.conn.execute("PRAGMA user_version = 5")
         # 死链表是后加的：第一次建表时把缓存里已经验出的死链一次性补进去
         if backfill_dead:
             rows = self.conn.execute(

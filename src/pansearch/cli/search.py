@@ -390,7 +390,7 @@ def _verify_batch_cli(
     )
     if counts["unsupported"]:
         out.print(
-            f"[dim]不支持验活的 {counts['unsupported']} 条（迅雷/UC/123/PikPak/电驴等）"
+            f"[dim]不支持验活的 {counts['unsupported']} 条（迅雷/PikPak/城通/电驴等）"
             f"未经验证，不代表有效[/dim]"
         )
     if unrecognised:
@@ -573,10 +573,10 @@ def register(app: typer.Typer) -> None:
         ),
         csv_out: Optional[Path] = typer.Option(None, "--csv", help="批量结果导出为 CSV"),
     ) -> None:
-        """校验单条或批量网盘链接是否有效（支持百度/夸克/阿里/115/天翼）。
+        """校验单条或批量网盘链接是否有效（支持百度/夸克/UC/阿里/115/天翼/123/移动139/蓝奏/金山文档/Mega/GDrive/磁力）。
 
         只给一条链接、且不带 -f / --alive-only / --json / --csv 时为单条校验；
-        其余情况按批量处理：按分享指纹去重、表格 + 汇总，迅雷/UC/123/PikPak/电驴/直链标"不支持"且不算存活。
+        其余情况按批量处理：按分享指纹去重、表格 + 汇总，迅雷/PikPak/城通/电驴/直链标"不支持"且不算存活。
         退出码：0=全活 / 3=含失效 / 1=无法识别或空输入 / 2=不支持或未知或非法参数。
         """
         url_list = list(urls or [])

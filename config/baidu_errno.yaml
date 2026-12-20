@@ -1,11 +1,14 @@
 # 百度网盘接口 errno 码表
-# 实测校准日期：2026-09-12（真实链接 + 随机伪造 token 交叉验证）
+# 实测校准日期：2026-12-19（真实存活/取消/删除/过期链接 + 伪造 token 交叉验证）
 #
-# ⚠️ 最容易踩的坑：两个接口要求的 surl 形式**相反**，用错就得到假阳性/假阴性。
-#
-#   shorturlinfo   用【完整 token（带开头 1）】-> 真实=-9 / 伪造=140  ← 有区分度
-#                  用【去掉开头 1】          -> 恒返回 2            ← 无区分度，假阳性！
-#   share/verify   必须用【去掉开头 1】      -> 0=码对 / -12=码错 / 105=不存在
+# ⚠️ 两个关键实测结论：
+#   1. 两个接口要求的 surl 形式相反：
+#        shorturlinfo   用【完整 token（带开头 1）】-> -9=存活需码 / 0=存活免码 / -21=已取消 / -3=已删除 / 140=不存在
+#                       用【去掉开头 1】          -> 恒返回 2（无区分度，假阳性！）
+#        share/verify   必须用【去掉开头 1】      -> 0=码对 / -9,-12=码错 / 105=不存在
+#   2. ⚠️ share/verify 对「已取消分享（shorturlinfo=-21）」也会返回 errno=0 和 randsk！
+#      因此 share/verify=0 **绝不能直接判活**，必须紧接着用 randsk 查 /share/list（或回退 shorturlinfo）
+#      确认分享未被取消、未删除、未过期且文件列表非空。
 #
 # 接口变动时只改这个文件，不用改代码。
 
@@ -14,26 +17,29 @@ shorturlinfo:
   #     &app_id=250528&channel=chunlei&clienttype=0&t=<ms>
   token_form: full        # full = 保留开头那个 1
   "0": alive              # 存活，无需提取码
-  "-9": need_pwd          # 存活，需要提取码
-  "-21": need_pwd         # 存活（实测真链接返回此值，且 share/verify=0）
-  "140": not_found        # 链接不存在（伪造 token 的典型返回）
-  "-3": dead              # 分享已失效 / token 格式非法
+  "-9": need_pwd          # 存活，需要提取码（show_msg: 提取码验证失败，请重试）
+  "-21": dead             # 已取消分享（实测 show_msg: 来晚啦，该分享已被取消；share/verify 仍会误返 0！）
+  "-3": dead              # 分享已失效 / 文件已经被删除（show_msg: 来晚啦，文件已经被删除）
+  "-7": not_found         # 链接不存在或格式错误
+  "-12": dead             # 分享已被取消或失效
+  "105": not_found        # 链接不存在
+  "110": dead             # 分享已失效
+  "115": dead             # 分享因违规被禁止访问
+  "117": dead             # 分享已过期
+  "140": not_found        # 链接不存在（show_msg: 啊哦，链接出错了）
+  "145": dead             # 分享已被取消或失效
 
 share_verify:
   # POST https://pan.baidu.com/share/verify?surl=<去掉开头1>&t=<ms>
   #      &channel=chunlei&web=1&app_id=250528&clienttype=0
   # Referer: https://pan.baidu.com/share/init?surl=<去掉开头1>
   # body: pwd=<提取码>&vcode=&vcode_str=
-  #
-  # 实测（3 条存活链接 × 每码 3 次）：正确码 3/3 返回 0，错误码 9/9 返回 -9，伪造链接 105。
   token_form: strip_one
-  "0": alive              # 提取码正确，返回 randsk
-  "-9": wrong_pwd         # 提取码错误（链接本身可能仍然存活）
+  "0": alive              # 提取码正确（仍需 /share/list 或 shorturlinfo 二次确认分享未取消/未删！）
+  "-9": wrong_pwd         # 提取码错误（链接本身可能仍然存活，交由 shorturlinfo 确认生死）
   "-12": wrong_pwd        # 视为码错，交由 shorturlinfo 兜底判定链接是否还在
   "105": not_found        # 分享不存在 / 已失效
-  # ⚠️ 2026-09 起实测：share/verify 对**所有**链接（含已验证存活的）恒返回 -62，
-  #    百度改了这个接口的行为。它不代表失效，也不能当成功，所以判为 unknown，
-  #    由 Verifier 自动回退到 shorturlinfo 去判定"链接还在不在"。
+  # share/verify 偶发对所有链接返回 -62 时判为 unknown，自动回退到 shorturlinfo 判定生死
   "-62": unknown
 
 # 未知 errno 的默认判定（保守：不宣称失效，也不宣称有效）

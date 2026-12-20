@@ -198,6 +198,8 @@ async def test_cache_and_unsupported_do_not_consume_network_budget(tmp_path):
 
     def handler(request):
         requests.append(request)
+        if "sharepage/detail" in str(request.url):
+            return httpx.Response(200, json={"code": 0, "data": {"share": {"status": 1}, "list": [{"fid": "1"}]}, "metadata": {"_total": 1}})
         return httpx.Response(200, json={"code": 0, "data": {"stoken": "token"}})
 
     try:
@@ -207,7 +209,12 @@ async def test_cache_and_unsupported_do_not_consume_network_budget(tmp_path):
             await pool.verify_all(resources, budget=1)
             assert pool.stats["cache_hit"] == 2
             assert pool.stats["budget_skipped"] == 1
-        assert len(requests) == 1
+            assert pool.stats["checked"] == 1
+        # 仅 1 条未缓存夸克资源发起联网验活（二段校验：token + detail），cached/dead/unsupported/skip 均不占预算
+        assert [r.url.path for r in requests] == [
+            "/1/clouddrive/share/sharepage/token",
+            "/1/clouddrive/share/sharepage/detail",
+        ]
         assert resources[2].status is Status.ALIVE
         assert resources[3].status is Status.UNSUPPORTED
         assert resources[4].status is Status.UNCHECKED
@@ -226,6 +233,11 @@ async def test_verify_deadline_preserves_completed_results_and_cancels_requests(
                 await asyncio.Event().wait()
             finally:
                 cancelled.set()
+        if "sharepage/detail" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"share": {"status": 1}, "list": [{"fid": "1"}]}, "metadata": {"_total": 1}},
+            )
         return httpx.Response(200, json={"code": 0, "data": {"stoken": "token"}})
 
     try:

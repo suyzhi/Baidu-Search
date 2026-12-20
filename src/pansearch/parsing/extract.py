@@ -150,6 +150,11 @@ def extract_from_text(
     spans: list[tuple[int, int]] = []
 
     def add_link(start: int, end: int, url: str) -> None:
+        # 拒绝搜索摘要 / 帖子摘录中被省略号截断的残缺链接（如 https://pan.baidu.com/s/1bjvY...）
+        if url.endswith(("..", "…")) or "…" in url or text[end : end + 1] == "…":
+            return
+        if url.endswith("."):
+            url = url[:-1]
         pan_type = detect_pan_type(url)
         if pan_type is PanType.OTHER:
             return

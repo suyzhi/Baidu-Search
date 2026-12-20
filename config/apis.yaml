@@ -640,3 +640,85 @@ apis:
       - MovieReleaseName
     link: SubtitlesLink
     max_items: 20
+
+  # ---- 2026-12-19 实测免 Key 公开 API 新增（AI 数据集/模型、设计 LoRA、前端/Rust 开源包）----
+  - name: huggingface_datasets
+    vertical: academic,course,software
+    enabled: true
+    weight: 0.7
+    url: "https://huggingface.co/api/datasets?search={q}&limit=20"
+    format: json
+    items: "$"
+    title: id
+    link_template: "https://huggingface.co/datasets/{id}"
+
+  - name: huggingface_models
+    vertical: academic,software,design
+    enabled: true
+    weight: 0.7
+    url: "https://huggingface.co/api/models?search={q}&limit=20"
+    format: json
+    items: "$"
+    title: id
+    link_template: "https://huggingface.co/{id}"
+
+  - name: civitai
+    vertical: design,anime
+    enabled: true
+    weight: 0.65
+    url: "https://civitai.com/api/v1/models?query={q}&limit=20&nsfw=false"
+    format: json
+    items: items
+    title: name
+    link_template: "https://civitai.com/models/{id}"
+
+  - name: npm_registry
+    vertical: software
+    enabled: true
+    weight: 0.65
+    url: "https://registry.npmjs.org/-/v1/search?text={q}&size=20"
+    format: json
+    items: objects
+    title: package.name
+    link: package.links.npm
+
+  - name: crates_io
+    vertical: software
+    enabled: true
+    weight: 0.65
+    headers:
+      User-Agent: "pansearch/1.0 (https://github.com/pansearch; open-source search tool)"
+    url: "https://crates.io/api/v1/crates?q={q}&per_page=20"
+    format: json
+    items: crates
+    title: name
+    link_template: "https://crates.io/crates/{id}"
+
+  # ---- 魔搭社区 ModelScope（国内主力 AI 模型 / 数据集开源平台，实测 HTTP 200 直链）----
+  - name: modelscope_models
+    vertical: academic,software,design
+    enabled: true
+    weight: 0.7
+    method: PUT
+    url: "https://modelscope.cn/api/v1/dolphin/models"
+    body: '{"PageSize": 20, "PageNumber": 1, "Name": "{q}", "SortBy": "Default"}'
+    format: json
+    items: Data.Model.Models
+    title:
+      - ChineseName
+      - Name
+    title_prefix_field: Path
+    link_template: "https://modelscope.cn/models/{Path}/{Name}"
+
+  - name: modelscope_datasets
+    vertical: academic,course,software
+    enabled: true
+    weight: 0.7
+    url: "https://modelscope.cn/api/v1/dolphin/datasets?PageSize=20&PageNumber=1&Query={q}"
+    format: json
+    items: Data
+    title:
+      - ChineseName
+      - Name
+    title_prefix_field: Namespace
+    link_template: "https://modelscope.cn/datasets/{Namespace}/{Name}"

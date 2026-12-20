@@ -168,10 +168,10 @@ def test_shipped_api_config_is_valid():
     assert apis, "config/apis.yaml 里的 API 都不可用？"
     for api in apis:
         name = api.get("name")
-        # 关键词可以落在 URL（GET）或 body（POST，figshare 这类检索接口只收 POST）
-        if str(api.get("method") or "get").upper() == "POST":
+        # 关键词可以落在 URL（GET）或 body（POST/PUT，figshare / modelscope 这类接口收 JSON body）
+        if str(api.get("method") or "get").upper() in ("POST", "PUT"):
             assert api.get("url"), name
-            assert "{q}" in str(api.get("body") or ""), f"{name}: POST 的查询词必须写在 body 里"
+            assert "{q}" in str(api.get("body") or ""), f"{name}: POST/PUT 的查询词必须写在 body 里"
         else:
             assert api.get("url") and "{q}" in api["url"], name
         # HTML 搜索页用 link_re 抽链接，不需要 items

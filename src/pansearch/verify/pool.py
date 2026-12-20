@@ -377,8 +377,30 @@ class VerifierPool:
         task = self._early.get(self._early_key(res))
         if task is not None:
             return task
+        fallback = self._early_by_key.get(res.key)
         if not self._validates_password(res):
-            return self._early_by_key.get(res.key)
+            return fallback
+        # 会校验提取码的网盘（百度非旁路 / 夸克 / UC / 阿里 / 115 / 天翼 / 123 / 移动）：
+        # 1) 绝不把带码校验的结果跨密码/无码复用（避免把「有效码」污染给「错码」或「无码」）；
+        # 2) 仅当「无码预检」已完成且确认无需提取码（公开 ALIVE）时，可复用到带码命中；
+        # 3) 或任一已完成的同 key 预检已确认分享本身失效（DEAD / NOT_FOUND）时，可复用。
+        no_pwd = self._early.get((res.key, None))
+        if (
+            no_pwd is not None
+            and no_pwd.done()
+            and not no_pwd.cancelled()
+            and no_pwd.exception() is None
+            and no_pwd.result().status is Status.ALIVE
+        ):
+            return no_pwd
+        if (
+            fallback is not None
+            and fallback.done()
+            and not fallback.cancelled()
+            and fallback.exception() is None
+            and fallback.result().status in (Status.DEAD, Status.NOT_FOUND)
+        ):
+            return fallback
         return None
 
     def prefetch(self, resources: list[Resource], *, limit: int = 0) -> int:
@@ -393,7 +415,7 @@ class VerifierPool:
             key = self._early_key(res)
             if key in self._early or not self.supports(res.pan_type):
                 continue
-            if not self._validates_password(res) and res.key in self._early_by_key:
+            if self._lookup_early(res) is not None:
                 continue
             if self._is_circuit_open(res):
                 continue
@@ -409,14 +431,6 @@ class VerifierPool:
 
     @staticmethod
     def _adjust_early_result(res: Resource, result: VerifyResult) -> VerifyResult:
-        if (
-            res.pan_type is PanType.TIANYI
-            and res.pwd
-            and result.status is Status.NEED_PWD
-        ):
-            return result.model_copy(
-                update={"status": Status.ALIVE, "note": None, "pwd_verified": False}
-            )
         return result
 
     def peek(self, res: Resource) -> VerifyResult | None:

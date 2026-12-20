@@ -62,7 +62,7 @@ def record(seen: dict, share_errno=0, short_errno=2):
 
 async def test_share_verify_uses_stripped_token_and_detects_alive(tmp_path):
     seen: dict = {}
-    verifier = make_verifier(tmp_path, record(seen, share_errno=0))
+    verifier = make_verifier(tmp_path, record(seen, share_errno=0, short_errno=-9))
     out = await verifier.verify(make_resource("abcd"))
     assert out.status is Status.ALIVE
     assert out.errno == 0
@@ -141,7 +141,7 @@ async def test_verified_alive_still_requires_errno_zero(tmp_path):
 
     # 用独立的缓存目录，避免命中上一条的缓存
     seen2: dict = {}
-    verifier2 = make_verifier(tmp_path / "second", record(seen2, share_errno=0))
+    verifier2 = make_verifier(tmp_path / "second", record(seen2, share_errno=0, short_errno=-9))
     ok = await verifier2.verify(make_resource("abcd"))
     assert ok.status is Status.ALIVE
     assert ok.pwd_verified is True
@@ -150,7 +150,7 @@ async def test_verified_alive_still_requires_errno_zero(tmp_path):
 async def test_cache_hit_writes_back_to_resource(tmp_path):
     """回归：缓存命中必须写回 res.verify，否则会被显示成"未校验"。"""
     seen: dict = {}
-    verifier = make_verifier(tmp_path, record(seen, share_errno=0))
+    verifier = make_verifier(tmp_path, record(seen, share_errno=0, short_errno=-9))
     res = make_resource("abcd")
 
     first = await verifier.verify(res)
@@ -194,7 +194,9 @@ async def test_non_baidu_is_unsupported(tmp_path):
      # errno=2 只会在"用去掉开头 1 的 token"时出现（对任何链接都返回 2），
      # 因此它是无区分度的假阳性信号 -> 保守判为 unknown，绝不宣称存活。
      (2, Status.UNKNOWN),
-     (-9, Status.NEED_PWD), (-21, Status.NEED_PWD),
+     (-9, Status.NEED_PWD),
+     # 实测 errno=-21 为「来晚啦，该分享已被取消」，不是需码
+     (-21, Status.DEAD),
      (140, Status.NOT_FOUND), (-3, Status.DEAD)],
 )
 async def test_shorturlinfo_errno_table(tmp_path, short_errno, expected):
@@ -422,5 +424,205 @@ async def test_baidu_limiter_penalizes_429_403_and_rewards_normal(tmp_path):
         r3 = await verifier.verify(_link(3))
         assert r3.status is Status.ALIVE
         assert verifier.limiter.interval < penalized_interval
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_share_verify_zero_followed_by_share_list_catches_cancelled_and_empty(tmp_path):
+    """回归：百度 share/verify 对已取消分享仍返回 errno=0 + randsk，必须走 share/list 二次确认。"""
+    seen_cookies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/share/verify" in url:
+            surl = request.url.params.get("surl", "")
+            return httpx.Response(200, json={"errno": 0, "randsk": f"sk_{surl}"})
+        if "/share/list" in url:
+            seen_cookies.append(request.headers.get("cookie", ""))
+            su = request.url.params.get("shorturl", "")
+            if su.endswith("DEAD21"):
+                return httpx.Response(200, json={"errno": -21, "show_msg": "来晚啦，该分享已被取消"})
+            if su.endswith("EMPTY0"):
+                return httpx.Response(200, json={"errno": 0, "list": []})
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "title": "真实资源包",
+                    "list": [{"server_filename": "三体全集.epub", "size": 2097152, "isdir": 0}],
+                },
+            )
+        return httpx.Response(200, json={"errno": 0})
+
+    verifier = make_verifier(tmp_path, handler)
+
+    def _res(suffix: str):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1TestShare{suffix}", pwd="abcd")]
+        )[0]
+
+    try:
+        r_dead = await verifier.verify(_res("DEAD21"))
+        assert r_dead.status is Status.DEAD
+        assert r_dead.errno == -21
+        assert "取消" in (r_dead.note or "")
+
+        r_empty = await verifier.verify(_res("EMPTY0"))
+        assert r_empty.status is Status.DEAD
+        assert "为空" in (r_empty.note or "")
+
+        r_alive = await verifier.verify(_res("LIVE01"))
+        assert r_alive.status is Status.ALIVE
+        assert r_alive.pwd_verified is True
+        assert r_alive.title_hint == "三体全集.epub"
+        assert r_alive.size_hint == "2 MB"
+        assert any("BDCLND=sk_TestShareLIVE01" in c for c in seen_cookies)
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_shorturlinfo_empty_list_and_show_msg_inference(tmp_path):
+    """shorturlinfo 返回空 list 或未知错误码但 show_msg 明确写着「已被取消/不存在」时不得误判存活。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        su = request.url.params.get("shorturl", "")
+        if su.endswith("EMPTY"):
+            return httpx.Response(200, json={"errno": 0, "list": []})
+        if su.endswith("MSG99"):
+            return httpx.Response(200, json={"errno": 99999, "show_msg": "啊哦，你来晚了，分享的文件已经被取消了"})
+        return httpx.Response(200, json={"errno": 0, "title": "正常文件", "list": [{"server_filename": "a.zip", "size": 1024}]})
+
+    verifier = make_verifier(tmp_path, handler)
+
+    def _res(suffix: str):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1ShortTest{suffix}")]
+        )[0]
+
+    try:
+        assert (await verifier.verify(_res("EMPTY"))).status is Status.DEAD
+        assert (await verifier.verify(_res("MSG99"))).status is Status.DEAD
+        r_ok = await verifier.verify(_res("OK001"))
+        assert r_ok.status is Status.ALIVE and r_ok.title_hint == "正常文件"
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_no_randsk_unknown_shorturlinfo_does_not_claim_alive(tmp_path):
+    """回归：share/verify=0 但未返回 randsk 且回退 shorturlinfo 返回 unknown(errno=2) 时绝不能判 ALIVE。"""
+    seen: dict = {}
+    verifier = make_verifier(tmp_path, record(seen, share_errno=0, short_errno=2))
+    try:
+        out = await verifier.verify(make_resource("abcd"))
+        assert out.status is Status.UNKNOWN
+        assert out.pwd_verified is False
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_concurrent_bdclnd_cookie_isolation(tmp_path):
+    """并发压测：12 条混杂存活与 -21 取消分享的链接返回 Set-Cookie: BDCLND 时，绝不串味。"""
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/share/verify" in url:
+            su = request.url.params.get("surl", "")
+            sk = f"sk_{su}"
+            return httpx.Response(
+                200,
+                json={"errno": 0, "randsk": sk},
+                headers={"Set-Cookie": f"BDCLND={sk}; Path=/; Domain=.pan.baidu.com"},
+            )
+        if "/share/list" in url:
+            su = request.url.params.get("shorturl", "")
+            cookie = request.headers.get("cookie", "")
+            expected_sk = f"BDCLND=sk_{su}"
+            # 严格校验每次 /share/list 请求携带的 BDCLND 恰好属于当前链接、未混入他人的 randsk
+            assert expected_sk in cookie, f"cookie mismatch for {su}: {cookie!r}"
+            assert cookie.count("BDCLND=") == 1, f"duplicate BDCLND leaked: {cookie!r}"
+            if "DEAD" in su:
+                return httpx.Response(200, json={"errno": -21, "show_msg": "来晚啦，该分享已被取消"})
+            return httpx.Response(
+                200,
+                json={"errno": 0, "list": [{"server_filename": f"file_{su}.zip", "size": 1024, "isdir": 0}]},
+            )
+        return httpx.Response(200, json={"errno": 0})
+
+    verifier = make_verifier(tmp_path, handler)
+    verifier._client.cookies.set("BAIDUID", "base_id", domain=".baidu.com", path="/")
+    items = [
+        build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1Conc{'DEAD' if i % 2 else 'LIVE'}{i:02d}", pwd="abcd")]
+        )[0]
+        for i in range(12)
+    ]
+    try:
+        results = await asyncio.gather(*(verifier.verify(r) for r in items))
+        for i, res in enumerate(results):
+            if i % 2:
+                assert res.status is Status.DEAD
+            else:
+                assert res.status is Status.ALIVE and res.pwd_verified is True
+        # 共享 jar 上绝不残留 BDCLND，但基础 BAIDUID 仍在
+        jar_names = {ck.name for ck in verifier._client.cookies.jar}
+        assert "BDCLND" not in jar_names
+        assert "BAIDUID" in jar_names
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_share_list_fail_closed_on_rejection_network_error_and_missing_list(tmp_path):
+    """回归：share/list 返回 -9/118 拒绝、网络失败或 errno=0 缺少 list 时，回退 shorturlinfo=-9 绝不能把链接升级为 ALIVE。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/share/verify" in url:
+            su = request.url.params.get("surl", "")
+            return httpx.Response(200, json={"errno": 0, "randsk": f"sk_{su}"})
+        if "/share/list" in url:
+            su = request.url.params.get("shorturl", "")
+            if "REJ9" in su:
+                return httpx.Response(200, json={"errno": -9, "show_msg": "提取码错误"})
+            if "REJ118" in su:
+                return httpx.Response(200, json={"errno": 118, "show_msg": "无权限查看"})
+            if "NETERR" in su:
+                return httpx.Response(503, text="service unavailable")
+            if "NOLIST" in su:
+                return httpx.Response(200, json={"errno": 0, "title": "缺列表"})
+            if "DEADFB" in su:
+                return httpx.Response(503, text="service unavailable")
+        if "/api/shorturlinfo" in url:
+            su = request.url.params.get("shorturl", "")
+            if "DEADFB" in su:
+                return httpx.Response(200, json={"errno": -21, "show_msg": "已取消"})
+            return httpx.Response(200, json={"errno": -9, "title": "加密资源"})
+        return httpx.Response(200, json={"errno": 0})
+
+    verifier = make_verifier(tmp_path, handler)
+
+    def _res(tag: str):
+        return build_resources(
+            [RawHit(source="t", kind="t", url=f"https://pan.baidu.com/s/1BaiduFC{tag}", pwd="abcd")]
+        )[0]
+
+    try:
+        for tag in ("REJ9", "REJ118", "NETERR", "NOLIST"):
+            out = await verifier.verify(_res(tag))
+            assert out.status is Status.UNKNOWN, f"{tag} unexpectedly returned {out}"
+            assert out.pwd_verified is False, tag
+        # share/list 网络失败但 shorturlinfo 明确返回 -21 取消时仍可准确判 DEAD
+        out_dead = await verifier.verify(_res("DEADFB"))
+        assert out_dead.status is Status.DEAD
+    finally:
+        await verifier.__aexit__()
+
+
+async def test_baidu_no_randsk_public_shorturlinfo_does_not_claim_pwd_verified(tmp_path):
+    """share/verify=0 无 randsk 且 shorturlinfo=0（公开免密分享）时，绝不能宣称 pwd_verified=True。"""
+    seen: dict = {}
+    verifier = make_verifier(tmp_path, record(seen, share_errno=0, short_errno=0))
+    try:
+        out = await verifier.verify(make_resource("zzzz"))
+        assert out.status is Status.ALIVE
+        assert out.pwd_verified is False
     finally:
         await verifier.__aexit__()

@@ -27,9 +27,12 @@ from .services import (
     LanzouVerifier,
     MagnetVerifier,
     MegaVerifier,
+    Mobile139Verifier,
     Pan115Verifier,
+    Pan123Verifier,
     QuarkVerifier,
     TianyiVerifier,
+    UCVerifier,
 )
 
 __all__ = [
@@ -46,11 +49,14 @@ __all__ = [
     "LanzouVerifier",
     "MagnetVerifier",
     "MegaVerifier",
+    "Mobile139Verifier",
     "Pan115Verifier",
+    "Pan123Verifier",
     "QuarkVerifier",
     "ServiceCircuit",
     "ServiceVerifier",
     "TianyiVerifier",
+    "UCVerifier",
     "VerifierPool",
     "VerifyCache",
     "bucket",

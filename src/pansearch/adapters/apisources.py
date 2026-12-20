@@ -318,12 +318,13 @@ class ApiSourcesAdapter(Adapter):
         for cand_url in candidate_urls:
             used_url = cand_url
             try:
-                if method == "POST":
+                if method in ("POST", "PUT"):
                     # 对 kw 做 JSON 字符串转义，避免查询含引号/反斜杠时破坏 JSON body
                     escaped_kw = json.dumps(kw, ensure_ascii=False)[1:-1]
                     payload = str(api.get("body") or "{}").replace("{q}", escaped_kw)
                     headers.setdefault("Content-Type", "application/json")
-                    resp = await client.post(
+                    resp = await client.request(
+                        method,
                         cand_url,
                         content=payload.encode("utf-8"),
                         timeout=timeout,

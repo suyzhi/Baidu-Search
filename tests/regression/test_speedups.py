@@ -230,10 +230,16 @@ async def test_prefetch_results_reused_and_counted_in_budget(tmp_path):
     calls = []
 
     def handler(request):
-        calls.append(str(request.url))
-        return httpx.Response(200, json={"status": 200, "code": 0})
+        url = str(request.url)
+        if "sharepage/detail" in url:
+            return httpx.Response(
+                200,
+                json={"status": 200, "code": 0, "data": {"share": {"status": 1}, "list": [{"fid": "1"}]}, "metadata": {"_total": 1}},
+            )
+        calls.append(url)
+        return httpx.Response(200, json={"status": 200, "code": 0, "data": {"stoken": "st_ok"}})
 
-    pool = await _pool(tmp_path, handler)
+    pool = await _pool(tmp_path, handler, services={"quark": {"qps": 0}})
     try:
         early = [_quark(i) for i in range(3)]
         assert pool.prefetch(early, limit=2) == 2      # 提前验活上限
@@ -254,14 +260,20 @@ async def test_prefetch_results_reused_and_counted_in_budget(tmp_path):
 
 async def test_prefetch_key_includes_password(tmp_path):
     def handler(request):
-        if "115.com" in str(request.url):
+        url = str(request.url)
+        if "115.com" in url:
             return httpx.Response(200, json={"state": False, "errno": 4100012})
-        return httpx.Response(200, json={"status": 200, "code": 0})
+        if "sharepage/detail" in url:
+            return httpx.Response(
+                200,
+                json={"status": 200, "code": 0, "data": {"share": {"status": 1}, "list": [{"fid": "1"}]}, "metadata": {"_total": 1}},
+            )
+        return httpx.Response(200, json={"status": 200, "code": 0, "data": {"stoken": "st_ok"}})
 
     p115_no_pwd = build_resources([RawHit(source="t", kind="t", url="https://115cdn.com/s/swwfcbh3wrb", title="沙丘")])[0]
     p115_with_pwd = build_resources([RawHit(source="t", kind="t", url="https://115cdn.com/s/swwfcbh3wrb", pwd="abcd", title="沙丘")])[0]
 
-    pool = await _pool(tmp_path, handler)
+    pool = await _pool(tmp_path, handler, services={"quark": {"qps": 0}, "115": {"qps": 0}})
     try:
         pool.prefetch([_quark(1), p115_no_pwd], limit=0)
         await asyncio.sleep(0.05)

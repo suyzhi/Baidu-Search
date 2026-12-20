@@ -454,3 +454,127 @@ sites:
   result_re: https://www\.puresys\.net/\d+\.html
   verified: true
   note: probe https://www.puresys.net/?s={q} yield=4
+- name: ypojie
+  domain: www.ypojie.com
+  verticals:
+  - software
+  search: https://www.ypojie.com/?s={q}
+  result_re: https://www\.ypojie\.com/[a-z0-9_-]+\.html
+  verified: true
+  note: probe 2026-12-19 yield=12 (software, Baidu/Quark/CTFile live SiteSearch verified)
+- name: salttiger
+  domain: salttiger.com
+  verticals:
+  - ebook
+  - course
+  search: https://salttiger.com/?s={q}
+  result_re: https://salttiger\.com/[a-z0-9_-]+/
+  verified: true
+  note: probe 2026-12-19 yield=10 (ebook/course, Baidu pan links live SiteSearch verified)
+- name: lookae
+  domain: www.lookae.com
+  verticals:
+  - design
+  search: https://www.lookae.com/?s={q}
+  result_re: https://www\.lookae\.com/(?!wp-|category/|tag/|page/|author/|after-effects/|premiere-pro/|final-cut|davinci-resolve/|cinema-4d/|mac-osx/)[a-z0-9]+-[a-z0-9-]+/
+  verified: true
+  note: probe 2026-12-19 yield=6 (design, Baidu/Aliyun/CTFile live verified)
+- name: gfxcamp
+  domain: www.gfxcamp.com
+  verticals:
+  - design
+  search: https://www.gfxcamp.com/?s={q}
+  result_re: https://www\.gfxcamp\.com/(?!category/|tag/|page/|author/|wp-)[a-z0-9-]+/
+  verified: true
+  note: probe 2026-12-19 yield=2 (design, Baidu pan links live SiteSearch verified)
+- name: macwk
+  domain: www.macwk.cn
+  verticals:
+  - software
+  search: https://www.macwk.cn/?s={q}
+  result_re: https://www\.macwk\.cn/[a-z0-9_-]+/\d+\.html
+  verified: true
+  note: probe 2026-12-19 yield=1 (software, Quark pan links live SiteSearch verified)
+- name: shuge
+  domain: www.shuge.org
+  verticals:
+  - ebook
+  - academic
+  search: https://www.shuge.org/?s={q}
+  result_re: https://www\.shuge\.org/view/[a-z0-9_-]+/
+  verified: true
+  note: probe 2026-12-19 yield=26 (ebook/academic, Baidu/Quark/Archive.org live SiteSearch verified)
+- name: dyyjpro
+  domain: dyyjpro.com
+  verticals:
+  - movie
+  - general
+  search: https://dyyjpro.com/?s={q}
+  result_re: https://dyyjpro\.com/\d+\.html
+  verified: true
+  note: probe 2026-12-19 yield=19 (movie/general, Baidu+Quark live SiteSearch verified, garbage=0)
+- name: xl720
+  domain: www.xl720.com
+  verticals:
+  - movie
+  search: https://www.xl720.com/search/{q}
+  result_re: https://www\.xl720\.com/thunder/\d+\.html
+  verified: true
+  note: probe 2026-12-19 yield=109 (movie, magnet live SiteSearch verified, garbage=0)
+- name: hdmoli
+  domain: www.hdmoli.com
+  verticals:
+  - movie
+  search: https://www.hdmoli.com/search.php?searchkey={q}
+  result_re: https://www\.hdmoli\.com/[a-z0-9_-]+/[a-z0-9_-]+\.html
+  verified: true
+  note: probe 2026-12-19 yield=3 (movie, Quark+Baidu live SiteSearch verified, garbage=0)
+- name: xzys
+  domain: xzys.fun
+  verticals:
+  - movie
+  search: https://xzys.fun/search.html?keyword={q}
+  result_re: https://xzys\.fun/[a-z0-9_-]+/\d+\.html
+  verified: true
+  note: probe 2026-12-19 yield=2 (movie, Xunlei+Quark live SiteSearch verified, garbage=0)
+- name: gndown
+  domain: www.gndown.com
+  verticals:
+  - software
+  search: https://www.gndown.com/?s={q}
+  result_re: https://www\.gndown\.com/\d+\.html
+  verified: true
+  note: probe 2026-12-19 yield=4 (software, Quark+Baidu+123+CTFile live SiteSearch verified, garbage=0)
+- name: uy5
+  domain: www.uy5.net
+  verticals:
+  - software
+  search: https://www.uy5.net/?s={q}
+  result_re: https://www\.uy5\.net/[a-z0-9_-]+/\d+\.html
+  verified: true
+  note: probe 2026-12-19 yield=4 (software, Baidu live SiteSearch verified, garbage=0)
+- name: apprcn_soft
+  domain: www.apprcn.com
+  verticals:
+  - software
+  search: https://www.apprcn.com/?s={q}
+  result_re: https://www\.apprcn\.com/[a-z0-9_-]+\.html
+  verified: true
+  note: probe 2026-12-19 yield=2 (software, Baidu+Lanzou live SiteSearch verified, garbage=0)
+- name: flysheep6
+  domain: www.flysheep6.com
+  verticals:
+  - game
+  search: https://www.flysheep6.com/?s={q}
+  result_re: https://www\.flysheep6\.com/[a-z0-9_-]+/\d+
+  verified: true
+  note: probe 2026-12-19 yield=2 (game, Xunlei+Quark live SiteSearch verified, garbage=0)
+- name: itpanda
+  domain: itpanda.net
+  verticals:
+  - ebook
+  - course
+  search: https://itpanda.net/book/search?query={q}
+  result_re: https://itpanda\.net/[a-z0-9_-]+/\d+
+  verified: true
+  note: probe 2026-12-19 yield=1 (ebook/course, Quark live SiteSearch verified, garbage=0)

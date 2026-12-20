@@ -360,3 +360,123 @@ def test_lanzou_bare_domain_and_doc_overseas_ed2k_types():
 
     pq = parse_query("资源 pan:doc,gdrive,onedrive,mega,ed2k")
     assert set(pq.include_pans) == {PanType.DOC, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA, PanType.ED2K}
+
+
+def test_mobile139_fragment_mega_bang_and_encoded_cjk_cleanup():
+    """回归：移动139 #fragment 保留不折叠、Mega/OneDrive 叹号不被截断、URL 编码中文访问码自动清理。"""
+    from pansearch.parsing.extract import extract_from_text
+    from pansearch.parsing.normalize import fast_classify_url, pwd_from_url
+
+    # 1. 移动云盘两条不同 #/w/i/<id> 绝不能折叠成同一个 mobile:yun.139.com/shareweb
+    u1 = "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY"
+    u2 = "https://yun.139.com/shareweb/#/w/i/2i5hQ3B8kMN"
+    assert normalize_url(PanType.MOBILE, u1, None, None) == u1
+    assert normalize_url(PanType.MOBILE, u2, None, None) == u2
+    assert resource_key(PanType.MOBILE, u1, None) == "mobile:2i5hQ3A9zXY"
+    assert resource_key(PanType.MOBILE, u2, None) == "mobile:2i5hQ3B8kMN"
+    assert fast_classify_url(u1)[2] is None  # 走完整归一化路径而非快路径
+
+    # 2. Mega #F!id!key 与 OneDrive 1drv.ms/u/s!xxx 在正文抽取时保留 !
+    text = (
+        "资料1: https://mega.nz/#F!UWJlgAIB!9FkN8nYV-d2yET1VE6HhUA! "
+        "资料2: https://1drv.ms/u/s!Apkr97o6RyTXoETk7O3s6MIA-qs6"
+    )
+    hits = extract_from_text(text, source="test", kind="tg")
+    urls = {h.url for h in hits}
+    assert "https://mega.nz/#F!UWJlgAIB!9FkN8nYV-d2yET1VE6HhUA" in urls
+    assert "https://1drv.ms/u/s!Apkr97o6RyTXoETk7O3s6MIA-qs6" in urls
+
+    # 3. URL 编码或裸 Unicode 中文尾巴自动剥离并抽取访问码
+    dirty = "https://cloud.189.cn/t/NzQrA33y2Yf2%EF%BC%88%E8%AE%BF%E9%97%AE%E7%A0%81%EF%BC%9A7cf6%EF%BC%89"
+    assert normalize_url(PanType.TIANYI, dirty, None, None) == "https://cloud.189.cn/t/NzQrA33y2Yf2"
+    assert resource_key(PanType.TIANYI, dirty, None) == "tianyi:cloud.189.cn/t/NzQrA33y2Yf2"
+    assert pwd_from_url(dirty) == "7cf6"
+
+    dirty_raw = "https://cloud.189.cn/t/ZFFRj2YNNZRr（访问码：69ln）"
+    assert normalize_url(PanType.TIANYI, dirty_raw, None, None) == "https://cloud.189.cn/t/ZFFRj2YNNZRr"
+    assert resource_key(PanType.TIANYI, dirty_raw, None) == "tianyi:cloud.189.cn/t/ZFFRj2YNNZRr"
+    assert pwd_from_url(dirty_raw) == "69ln"
+    assert fast_classify_url(dirty_raw)[2] is None
+
+    # 4. 新增公开 API 直链域名
+    for direct_u in (
+        "https://huggingface.co/datasets/rajpurkar/squad",
+        "https://modelscope.cn/models/Qwen/Qwen4-35B-A3B",
+        "https://civitai.com/models/16014",
+        "https://www.npmjs.com/package/react",
+        "https://crates.io/crates/tokio",
+    ):
+        assert detect_pan_type(direct_u) is PanType.DIRECT
+
+    # 5. build_resources 端到端必须从 % 编码 / 原始中文后缀中抽回密码，绝不静默丢码
+    from pansearch.core.models import RawHit
+    from pansearch.parsing.dedupe import build_resources
+    from pansearch.parsing.normalize import looks_like_share
+
+    (r_enc,) = build_resources([RawHit(source="t", kind="tg", url=dirty)])
+    assert r_enc.url == "https://cloud.189.cn/t/NzQrA33y2Yf2"
+    assert r_enc.pwd == "7cf6"
+    (r_raw,) = build_resources([RawHit(source="t", kind="tg", url=dirty_raw)])
+    assert r_raw.url == "https://cloud.189.cn/t/ZFFRj2YNNZRr"
+    assert r_raw.pwd == "69ln"
+
+    # 6. 百度 /share/init?surl=<bare> 自动补回开头 '1'；yun.baidu.com/s/ 正常识别；零宽空格 %E2%80%8B 被剥离
+    assert parse_baidu("https://pan.baidu.com/share/init?surl=Xy0iU5C7L2849cPm0NUldg") == ("1Xy0iU5C7L2849cPm0NUldg", None)
+    assert parse_baidu("http://yun.baidu.com/s/1kUSTZkr") == ("1kUSTZkr", None)
+    assert normalize_url(PanType.QUARK, "https://pan.quark.cn/s/abc123456%E2%80%8B", None, None) == "https://pan.quark.cn/s/abc123456"
+
+    # 7. 天翼 /web/share?code= 归一为 /t/<code>；截断无 ID 的空入口被 looks_like_share 拦截
+    ty_web = "https://cloud.189.cn/web/share?code=NzQrA33y2Yf2"
+    assert looks_like_share(PanType.TIANYI, ty_web) is True
+    assert normalize_url(PanType.TIANYI, ty_web, None, None) == "https://cloud.189.cn/t/NzQrA33y2Yf2"
+    assert resource_key(PanType.TIANYI, ty_web, None) == "tianyi:cloud.189.cn/t/NzQrA33y2Yf2"
+    assert looks_like_share(PanType.TIANYI, "https://cloud.189.cn/web/share") is False
+    assert looks_like_share(PanType.MOBILE, "https://yun.139.com/shareweb/") is False
+    assert looks_like_share(PanType.QUARK, "https://pan.quark.cn/s/") is False
+    assert resource_key(PanType.MOBILE, "https://caiyun.139.com/m/i?1A5Cxyz", None) == "mobile:1A5Cxyz"
+
+    # 8. looks_like_share 拦截裸 /share 与 /share/home 等非分享入口；移动云盘剥离 URL 编码/裸中文提取码尾巴
+    for non_share_pan, non_share_u in (
+        (PanType.BAIDU, "https://pan.baidu.com/share/home"),
+        (PanType.BAIDU, "https://pan.baidu.com/share"),
+        (PanType.QUARK, "https://pan.quark.cn/share"),
+        (PanType.ALIYUN, "https://www.alipan.com/share"),
+        (PanType.GUANGYA, "https://guangyapan.com/share"),
+    ):
+        assert looks_like_share(non_share_pan, non_share_u) is False, non_share_u
+    assert looks_like_share(PanType.GUANGYA, "https://guangyapan.com/box/share/abc12345") is True
+    assert looks_like_share(PanType.GUANGYA, "https://guangyapan.com/share/abc12345") is True
+
+    mob_dirty_raw = "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY（提取码：ab12）"
+    mob_dirty_enc = "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY%EF%BC%88%E6%8F%90%E5%8F%96%E7%A0%81%EF%BC%9Acd34%EF%BC%89"
+    assert normalize_url(PanType.MOBILE, mob_dirty_raw, None, None) == "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY"
+    assert normalize_url(PanType.MOBILE, mob_dirty_enc, None, None) == "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY"
+    assert pwd_from_url(mob_dirty_raw) == "ab12"
+    assert pwd_from_url(mob_dirty_enc) == "cd34"
+    (mob_res,) = build_resources([RawHit(source="t", kind="tg", url=mob_dirty_enc)])
+    assert mob_res.url == "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY"
+    assert mob_res.pwd == "cd34"
+    assert mob_res.key == "mobile:2i5hQ3A9zXY"
+
+    # 9. 移动139 / 天翼含 %20 空格或英文括号 '(' 的中文尾巴也要干净剥离，不残留 %20 或 '('
+    mob_space_enc = "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY%20%EF%BC%88%E6%8F%90%E5%8F%96%E7%A0%81%EF%BC%9Aef56%EF%BC%89"
+    mob_ascii_paren = "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY(提取码:gh78)"
+    ty_ascii_paren = "https://cloud.189.cn/t/AbCdEfGhIjKl(访问码:1234)"
+    assert normalize_url(PanType.MOBILE, mob_space_enc, None, None) == "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY"
+    assert normalize_url(PanType.MOBILE, mob_ascii_paren, None, None) == "https://yun.139.com/shareweb/#/w/i/2i5hQ3A9zXY"
+    assert normalize_url(PanType.TIANYI, ty_ascii_paren, None, None) == "https://cloud.189.cn/t/AbCdEfGhIjKl"
+    assert pwd_from_url(mob_space_enc) == "ef56"
+    assert pwd_from_url(mob_ascii_paren) == "gh78"
+    assert pwd_from_url(ty_ascii_paren) == "1234"
+
+    # 10. 站点摘要中被省略号截断的残缺链接（... / …）必须拦截，单英文句点正常剥离
+    assert looks_like_share(PanType.BAIDU, "https://pan.baidu.com/s/1bjvY...") is False
+    assert looks_like_share(PanType.QUARK, "https://pan.quark.cn/s/4b9db942bd9b...") is False
+    assert looks_like_share(PanType.BAIDU, "https://pan.baidu.com/s/1bjvY…") is False
+    snippet = (
+        "残缺1 https://pan.baidu.com/s/1bjvY... "
+        "残缺2 https://pan.quark.cn/s/4b9db942bd9b… "
+        "完整 https://pan.quark.cn/s/9445de02f924."
+    )
+    extracted_urls = [h.url for h in extract_from_text(snippet, source="dyyjpro", kind="forum")]
+    assert extracted_urls == ["https://pan.quark.cn/s/9445de02f924"]

@@ -1,11 +1,15 @@
 """百度网盘分享链接验活。
 
-核心（实测校准于 2026-09-12）：
-  * surl 参数必须去掉开头那个 '1'，否则恒返回 105。
-  * 有提取码 → POST /share/verify（权威）：0=码正确 / -12=码错 / 105=不存在
-  * 无提取码 → GET /api/shorturlinfo：2=需提取码 / 0=无需码 / 140=不存在 / -3=失效
-  * 自适应 -62 旁路：share/verify 连续返回 -62 达阈值后，在冷却期内直接走 shorturlinfo，
-    冷却到期放行 1 条探测，若接口恢复自动退出旁路。
+核心（实测校准于 2026-12-19）：
+  * surl 形态相反：
+      - shorturlinfo 用【完整 token（带开头 1）】：-9=存活需码 / 0=存活免码 / -21=已取消 / -3=已删除 / 140=不存在
+      - share/verify 与 share/list 必须用【去掉开头 1】
+  * 关键防假阳：share/verify 对「已取消分享（-21）」也会返回 errno=0 和 randsk！
+    因此拿到 randsk 后必须紧接着用 BDCLND 调 /share/list（失败时回退 shorturlinfo）
+    二次确认分享未取消、未删除、未过期且文件列表非空，同时拿回真实文件名与大小。
+  * 并发隔离：BDCLND 只以单次请求 Cookie 传给 /share/list，不在共享 client cookie jar 中串味。
+  * 自适应 -62 旁路：share/verify 连续返回 -62 达阈值后，冷却期内直走 shorturlinfo，
+    冷却到期放行 1 条探测，若恢复则自动退出旁路。
 
 全部免登录、无验证码。
 """
@@ -22,12 +26,43 @@ from ..core.config import cfg_float, cfg_int, errno_default, errno_map, verify_c
 from ..core.http import DEFAULT_UA, RateLimiter
 from ..core.models import PanType, Resource, Status, VerifyResult
 from ..parsing.normalize import strip_leading_one
-from .base import observe_http_response
+from .base import format_size_bytes, observe_http_response
 from .cache import VerifyCache
 
 UA = DEFAULT_UA
 PAN_ORIGIN = "https://pan.baidu.com"
 _NON_CACHEABLE = (Status.UNKNOWN, Status.UNCHECKED, Status.UNSUPPORTED)
+_DEAD_MSG_MARKERS: tuple[str, ...] = (
+    "已被取消",
+    "被取消",
+    "已取消",
+    "已经被删除",
+    "已被删除",
+    "被删除",
+    "已删除",
+    "已过期",
+    "已失效",
+    "违规",
+    "侵权",
+    "禁止访问",
+)
+_NOT_FOUND_MSG_MARKERS: tuple[str, ...] = (
+    "不存在",
+    "链接出错",
+    "链接无效",
+)
+
+
+def _infer_status_from_msg(show_msg: str | None) -> Status | None:
+    if not show_msg:
+        return None
+    for marker in _DEAD_MSG_MARKERS:
+        if marker in show_msg:
+            return Status.DEAD
+    for marker in _NOT_FOUND_MSG_MARKERS:
+        if marker in show_msg:
+            return Status.NOT_FOUND
+    return None
 
 
 class BaiduVerifier:
@@ -132,12 +167,46 @@ class BaiduVerifier:
                 pass
             self._warmed = True
 
+    def _clear_bdclnd_cookie(self) -> None:
+        """清理共享客户端上的 BDCLND，避免并发任务间 randsk 串味。"""
+        if self._client is None:
+            return
+        try:
+            self._client.cookies.delete("BDCLND")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _cookie_header(self, extra: dict[str, str] | None = None) -> str | None:
+        """构造单次请求 Cookie 头：复用 BAIDUID 等基础 Cookie，绝不带入脏 BDCLND。"""
+        if self._client is None:
+            return None
+        pairs: dict[str, str] = {}
+        try:
+            for k, v in self._client.cookies.items():
+                if k != "BDCLND":
+                    pairs[k] = v
+        except Exception:  # noqa: BLE001
+            pass
+        if extra:
+            pairs.update(extra)
+        if not pairs:
+            return None
+        return "; ".join(f"{k}={v}" for k, v in pairs.items())
+
     @staticmethod
     def _status_from(value: str) -> Status:
         try:
             return Status(value)
         except ValueError:
             return Status.UNKNOWN
+
+    def _map_su_status(self, errno: object, show_msg: str | None = None) -> Status:
+        status = self._status_from(str(self.su_map.get(errno, self.default)))
+        if status is Status.UNKNOWN and errno not in (None, 0):
+            inferred = _infer_status_from_msg(show_msg)
+            if inferred is not None:
+                return inferred
+        return status
 
     async def _request(self, method: str, url: str, **kw) -> httpx.Response | None:
         assert self._client is not None
@@ -147,6 +216,7 @@ class BaiduVerifier:
             try:
                 resp = await self._client.request(method, url, **kw)
                 observe_http_response(resp, self.limiter)
+                self._clear_bdclnd_cookie()
                 return resp
             except httpx.HTTPError as exc:  # 网络抖动 → 退避重试
                 last = exc
@@ -156,39 +226,26 @@ class BaiduVerifier:
             return None
         return None
 
-    async def _share_verify(self, bare: str, pwd: str) -> tuple[int | None, str | None]:
+    async def _share_verify(self, bare: str, pwd: str) -> tuple[int | None, str | None, str | None]:
         ts = int(time.time() * 1000)
         url = (
             f"{PAN_ORIGIN}/share/verify?surl={bare}&t={ts}"
             "&channel=chunlei&web=1&app_id=250528&clienttype=0"
         )
+        headers = {
+            "Referer": f"{PAN_ORIGIN}/share/init?surl={bare}",
+            "Origin": PAN_ORIGIN,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        cookie_hdr = self._cookie_header()
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
         resp = await self._request(
             "POST",
             url,
             data={"pwd": pwd, "vcode": "", "vcode_str": ""},
-            headers={
-                "Referer": f"{PAN_ORIGIN}/share/init?surl={bare}",
-                "Origin": PAN_ORIGIN,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
+            headers=headers,
         )
-        if resp is None or resp.status_code != 200:
-            return None, f"http={getattr(resp, 'status_code', 'err')}"
-        try:
-            payload = resp.json()
-        except ValueError:
-            return None, "非 JSON 响应"
-        if not isinstance(payload, dict):
-            return None, "非 JSON 响应"
-        return payload.get("errno"), None
-
-    async def _shorturlinfo(self, bare: str) -> tuple[int | None, str | None, str | None]:
-        ts = int(time.time() * 1000)
-        url = (
-            f"{PAN_ORIGIN}/api/shorturlinfo?shorturl={bare}&web=1"
-            f"&app_id=250528&channel=chunlei&clienttype=0&t={ts}"
-        )
-        resp = await self._request("GET", url)
         if resp is None or resp.status_code != 200:
             return None, f"http={getattr(resp, 'status_code', 'err')}", None
         try:
@@ -197,13 +254,87 @@ class BaiduVerifier:
             return None, "非 JSON 响应", None
         if not isinstance(payload, dict):
             return None, "非 JSON 响应", None
+        raw_randsk = payload.get("randsk")
+        randsk = str(raw_randsk).strip() if isinstance(raw_randsk, str) and raw_randsk.strip() else None
+        return payload.get("errno"), None, randsk
+
+    async def _shorturlinfo(
+        self, full_surl: str
+    ) -> tuple[int | None, str | None, str | None, str | None, bool]:
+        # shorturlinfo 必须传带开头 '1' 的完整 token（去掉 '1' 恒返回 errno=2 假阳）
+        req_surl = full_surl if full_surl.startswith("1") else f"1{full_surl}"
+        ts = int(time.time() * 1000)
+        url = (
+            f"{PAN_ORIGIN}/api/shorturlinfo?shorturl={req_surl}&web=1"
+            f"&app_id=250528&channel=chunlei&clienttype=0&t={ts}"
+        )
+        headers = {"Referer": PAN_ORIGIN + "/"}
+        cookie_hdr = self._cookie_header()
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        resp = await self._request("GET", url, headers=headers)
+        if resp is None or resp.status_code != 200:
+            return None, f"http={getattr(resp, 'status_code', 'err')}", None, None, False
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None, "非 JSON 响应", None, None, False
+        if not isinstance(payload, dict):
+            return None, "非 JSON 响应", None, None, False
         raw_title = payload.get("title")
         title_hint = (
             str(raw_title).strip() or None
             if isinstance(raw_title, str) and raw_title.strip()
             else None
         )
-        return payload.get("errno"), None, title_hint
+        raw_msg = payload.get("show_msg")
+        show_msg = str(raw_msg).strip()[:60] if isinstance(raw_msg, str) and raw_msg.strip() else None
+        items = payload.get("list")
+        is_empty_list = isinstance(items, list) and len(items) == 0
+        return payload.get("errno"), None, title_hint, show_msg, is_empty_list
+
+    async def _share_list(
+        self, bare: str, randsk: str
+    ) -> tuple[int | None, str | None, str | None, str | None, str | None, bool, bool]:
+        """携带 randsk 校验分享文件列表，彻底剔除「share/verify=0 但已取消(-21)/已删除(-3)/空目录」假阳。
+
+        返回 (errno, err, title_hint, size_hint, show_msg, is_empty_list, list_missing)。
+        """
+        url = (
+            f"{PAN_ORIGIN}/share/list?shorturl={bare}&root=1&web=1"
+            "&app_id=250528&channel=chunlei&clienttype=0&page=1&num=5"
+        )
+        headers = {"Referer": f"{PAN_ORIGIN}/s/1{bare}"}
+        cookie_hdr = self._cookie_header({"BDCLND": randsk})
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        resp = await self._request("GET", url, headers=headers)
+        if resp is None or resp.status_code != 200:
+            return None, f"http={getattr(resp, 'status_code', 'err')}", None, None, None, False, True
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None, "非 JSON 响应", None, None, None, False, True
+        if not isinstance(payload, dict):
+            return None, "非 JSON 响应", None, None, None, False, True
+        raw_msg = payload.get("show_msg")
+        show_msg = str(raw_msg).strip()[:60] if isinstance(raw_msg, str) and raw_msg.strip() else None
+        items = payload.get("list")
+        list_missing = not isinstance(items, list)
+        is_empty_list = isinstance(items, list) and len(items) == 0
+        title_hint: str | None = None
+        size_hint: str | None = None
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            fn = items[0].get("server_filename")
+            if isinstance(fn, str) and fn.strip():
+                title_hint = fn.strip()
+            if len(items) == 1 and str(items[0].get("isdir") or "0") == "0":
+                size_hint = format_size_bytes(items[0].get("size"))
+        if not title_hint:
+            raw_title = payload.get("title")
+            if isinstance(raw_title, str) and raw_title.strip():
+                title_hint = raw_title.strip().rsplit("/", 1)[-1].strip() or raw_title.strip()
+        return payload.get("errno"), None, title_hint, size_hint, show_msg, is_empty_list, list_missing
 
     async def verify(self, res: Resource, *, use_cache: bool = True) -> VerifyResult:
         """对一个 Resource 验活；非百度资源标记 unsupported。"""
@@ -228,7 +359,7 @@ class BaiduVerifier:
                 skip_sv, is_probe = self._should_skip_share_verify()
                 if skip_sv:
                     # 连续 -62 冷却中：直接走 shorturlinfo 省去一半请求（不宣称码已验证）
-                    alt_errno, alt_err, title_hint = await self._shorturlinfo(res.surl)
+                    alt_errno, alt_err, title_hint, su_msg, su_empty = await self._shorturlinfo(res.surl)
                     if alt_errno is None:
                         result = VerifyResult(
                             status=Status.UNKNOWN,
@@ -236,11 +367,14 @@ class BaiduVerifier:
                             note=alt_err,
                         )
                     else:
-                        alt = self._status_from(str(self.su_map.get(alt_errno, self.default)))
-                        if alt in (Status.ALIVE, Status.NEED_PWD):
+                        alt = self._map_su_status(alt_errno, su_msg)
+                        if alt is Status.ALIVE and su_empty:
+                            alt = Status.DEAD
+                            note = "分享目录为空或文件已被删除"
+                        elif alt in (Status.ALIVE, Status.NEED_PWD):
                             note = "链接存活，但提取码未经验证（share/verify -62 旁路直查 shorturlinfo）"
                         else:
-                            note = f"链接不可用（shorturlinfo {alt_errno}）"
+                            note = su_msg or f"链接不可用（shorturlinfo {alt_errno}）"
                         result = VerifyResult(
                             status=alt,
                             errno=alt_errno if isinstance(alt_errno, int) else None,
@@ -253,7 +387,7 @@ class BaiduVerifier:
                     # share/verify 必须用「去掉开头 1」的 surl
                     bare = strip_leading_one(res.surl)
                     try:
-                        errno, err = await self._share_verify(bare, res.pwd)
+                        errno, err, randsk = await self._share_verify(bare, res.pwd)
                     except BaseException:
                         if is_probe:
                             self._sv_probe_in_flight = False
@@ -280,55 +414,145 @@ class BaiduVerifier:
                         result = VerifyResult(status=Status.UNKNOWN, method="share_verify", note=err)
                     else:
                         status = self._status_from(str(self.sv_map.get(errno, self.default)))
-                        note = None
+                        note: str | None = None
                         title_hint: str | None = None
-                        if status is Status.WRONG_PWD:
+                        size_hint: str | None = None
+                        out_errno: int | None = errno if isinstance(errno, int) else None
+                        pwd_ok = False
+
+                        if status is Status.ALIVE and errno == 0:
+                            # ⚠️ 关键二次确认：share/verify 对已取消(-21)分享也会返回 0 + randsk！
+                            if randsk:
+                                l_errno, l_err, l_title, l_size, l_msg, l_empty, l_missing = await self._share_list(bare, randsk)
+                                if l_errno == 0:
+                                    if l_missing:
+                                        status = Status.UNKNOWN
+                                        pwd_ok = False
+                                        note = "share/list 缺少文件列表，无法确认可用"
+                                    elif l_empty:
+                                        status = Status.DEAD
+                                        note = "分享目录为空或文件已被删除"
+                                    else:
+                                        status = Status.ALIVE
+                                        pwd_ok = True
+                                        title_hint = l_title
+                                        size_hint = l_size
+                                elif l_errno is not None:
+                                    l_status = self._map_su_status(l_errno, l_msg)
+                                    if l_status in (Status.DEAD, Status.NOT_FOUND):
+                                        status = l_status
+                                        out_errno = l_errno if isinstance(l_errno, int) else out_errno
+                                        note = l_msg or f"分享不可用（share/list {l_errno}）"
+                                    else:
+                                        # share/list 返回拒绝/权限错误（如 -9 / 118）或未映射码：
+                                        # 仅借 shorturlinfo 拦截死链/不存在，绝不能将 shorturlinfo=-9 提升为 ALIVE+pwd_ok=True！
+                                        alt_errno, _, su_title, su_msg, su_empty = await self._shorturlinfo(res.surl)
+                                        alt = self._map_su_status(alt_errno, su_msg)
+                                        if alt in (Status.DEAD, Status.NOT_FOUND):
+                                            status = alt
+                                            out_errno = alt_errno if isinstance(alt_errno, int) else out_errno
+                                            note = su_msg or f"分享不可用（shorturlinfo {alt_errno}）"
+                                        elif alt is Status.ALIVE and su_empty:
+                                            status = Status.DEAD
+                                            note = "分享目录为空或文件已被删除"
+                                        else:
+                                            status = Status.UNKNOWN
+                                            pwd_ok = False
+                                            out_errno = l_errno if isinstance(l_errno, int) else out_errno
+                                            title_hint = su_title
+                                            note = l_msg or f"share/list 返回 {l_errno}，无法确认分享内容可用"
+                                else:
+                                    # share/list 网络/非 JSON 异常：同样仅借 shorturlinfo 拦截死链，fail-closed 不盲判 ALIVE
+                                    alt_errno, _, su_title, su_msg, su_empty = await self._shorturlinfo(res.surl)
+                                    alt = self._map_su_status(alt_errno, su_msg)
+                                    if alt in (Status.DEAD, Status.NOT_FOUND):
+                                        status = alt
+                                        out_errno = alt_errno if isinstance(alt_errno, int) else out_errno
+                                        note = su_msg or f"分享不可用（shorturlinfo {alt_errno}）"
+                                    elif alt is Status.ALIVE and su_empty:
+                                        status = Status.DEAD
+                                        note = "分享目录为空或文件已被删除"
+                                    else:
+                                        status = Status.UNKNOWN
+                                        pwd_ok = False
+                                        title_hint = su_title
+                                        note = f"share/list 校验异常 ({l_err or 'err'})，无法确认分享状态"
+                            else:
+                                # 无 randsk（极少数异常或精简响应）：仍查 shorturlinfo 拦截已取消/已删除
+                                alt_errno, _, su_title, su_msg, su_empty = await self._shorturlinfo(res.surl)
+                                alt = self._map_su_status(alt_errno, su_msg)
+                                if alt in (Status.DEAD, Status.NOT_FOUND):
+                                    status = alt
+                                    out_errno = alt_errno if isinstance(alt_errno, int) else out_errno
+                                    note = su_msg or f"分享不可用（shorturlinfo {alt_errno}）"
+                                elif alt is Status.ALIVE and su_empty:
+                                    status = Status.DEAD
+                                    note = "分享目录为空或文件已被删除"
+                                elif alt in (Status.ALIVE, Status.NEED_PWD):
+                                    status = Status.ALIVE
+                                    # 仅当 shorturlinfo=-9（明确需提取码）时才宣称码已验证；公开分享(alt=ALIVE)不假报 pwd_ok
+                                    pwd_ok = alt is Status.NEED_PWD
+                                    title_hint = su_title
+                                else:
+                                    status = Status.UNKNOWN
+                                    note = su_msg or "无法确认分享状态"
+                        elif status is Status.WRONG_PWD:
                             # 码不对 ≠ 链接失效：用 shorturlinfo 查链接本身是否还在。
-                            # 状态保持 wrong_pwd（"码错"是我们已知的信息，不该丢掉）
-                            alt_errno, _, su_title = await self._shorturlinfo(res.surl)
-                            alt = self._status_from(str(self.su_map.get(alt_errno, self.default)))
-                            if alt in (Status.ALIVE, Status.NEED_PWD):
+                            alt_errno, _, su_title, su_msg, su_empty = await self._shorturlinfo(res.surl)
+                            alt = self._map_su_status(alt_errno, su_msg)
+                            if alt is Status.ALIVE and su_empty:
+                                status = Status.DEAD
+                                note = "分享目录为空或文件已被删除"
+                            elif alt in (Status.ALIVE, Status.NEED_PWD):
                                 note = "链接存活，但提取码不正确"
                                 title_hint = su_title
                             else:
                                 status = alt
-                                note = "提取码错误且链接不可用"
+                                note = su_msg or "提取码错误且链接不可用"
                         elif status is Status.UNKNOWN:
-                            # 接口返回了没见过的码 —— 实测 2026-09 起 share/verify 对**所有**
-                            # 链接（含已验证存活的）恒返回 -62。这时回退到 shorturlinfo，
-                            # 至少判定"链接还在不在"，而不是把百度结果一律标成"未知"。
-                            alt_errno, _, su_title = await self._shorturlinfo(res.surl)
-                            alt = self._status_from(str(self.su_map.get(alt_errno, self.default)))
-                            if alt in (Status.ALIVE, Status.NEED_PWD):
+                            # 回退到 shorturlinfo 判定链接生死
+                            alt_errno, _, su_title, su_msg, su_empty = await self._shorturlinfo(res.surl)
+                            alt = self._map_su_status(alt_errno, su_msg)
+                            if alt is Status.ALIVE and su_empty:
+                                status = Status.DEAD
+                                note = "分享目录为空或文件已被删除"
+                            elif alt in (Status.ALIVE, Status.NEED_PWD):
                                 status = alt
                                 title_hint = su_title
                                 note = f"链接存活，但提取码未经验证（share/verify 返回 {errno}）"
                             else:
                                 status = alt
-                                note = (
+                                note = su_msg or (
                                     f"链接不可用（share/verify {errno}，"
                                     f"shorturlinfo {alt_errno}）"
                                 )
                         result = VerifyResult(
                             status=status,
-                            errno=errno if isinstance(errno, int) else None,
+                            errno=out_errno,
                             method="share_verify",
                             note=note,
                             title_hint=title_hint,
-                            # share/verify 返回 0 说明提取码确实被服务端校验通过
-                            pwd_verified=status is Status.ALIVE and errno == 0,
+                            size_hint=size_hint,
+                            pwd_verified=pwd_ok,
                         )
             else:
                 # shorturlinfo 必须用「完整 token（带开头 1）」，否则恒返回 2（假阳性）
-                errno, err, title_hint = await self._shorturlinfo(res.surl)
+                errno, err, title_hint, show_msg, is_empty_list = await self._shorturlinfo(res.surl)
                 if errno is None:
                     result = VerifyResult(status=Status.UNKNOWN, method="shorturlinfo", note=err)
                 else:
-                    status = self._status_from(str(self.su_map.get(errno, self.default)))
+                    status = self._map_su_status(errno, show_msg)
+                    note = None
+                    if status is Status.ALIVE and is_empty_list:
+                        status = Status.DEAD
+                        note = "分享目录为空或文件已被删除"
+                    elif status in (Status.DEAD, Status.NOT_FOUND) and show_msg:
+                        note = show_msg
                     result = VerifyResult(
                         status=status,
                         errno=errno if isinstance(errno, int) else None,
                         method="shorturlinfo",
+                        note=note,
                         title_hint=title_hint if status.alive else None,
                         pwd_verified=False,
                     )

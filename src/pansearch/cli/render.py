@@ -229,12 +229,12 @@ def build_summary(outcome, resources: list[Resource]) -> Panel:
         if unsupported and outcome.strict:
             lines.append(
                 f"[dim]已按严格模式剔除 {unsupported} 条不支持验活的网盘"
-                f"（迅雷/UC/123/PikPak/电驴等）[/dim]"
+                f"（迅雷/PikPak/城通/电驴等）[/dim]"
             )
         elif unsupported:
             lines.append(
                 f"[yellow]⚠ 保留 {unsupported} 条不支持验活的网盘结果"
-                f"（迅雷/UC/123/PikPak/电驴等），它们[bold]未经验证[/bold]，可能已失效；"
+                f"（迅雷/PikPak/城通/电驴等），它们[bold]未经验证[/bold]，可能已失效；"
                 f"加 --strict 可一并剔除[/yellow]"
             )
     timings = getattr(outcome, "timings", None) or {}

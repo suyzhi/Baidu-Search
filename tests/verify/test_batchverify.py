@@ -39,12 +39,16 @@ from pansearch.verify.cache import VerifyCache
 # ---------------------------------------------------------------- 假网络
 # 百度：share/verify 用去掉开头 1 的 surl，shorturlinfo 用完整 surl（见 test_verify.py）
 SHARE_ERRNO = {"BaiduOK": 0, "BaiduWrong": -9}  # 其余 105 = 不存在
-SHORT_ERRNO = {"1BaiduNeed": -9, "1BaiduWrong": -9, "1BaiduDead": 140}
+SHORT_ERRNO = {"1BaiduOK": -9, "1BaiduNeed": -9, "1BaiduWrong": -9, "1BaiduDead": 140}
 EVIL_TITLE = '=HYPERLINK("http://evil.example","点我")'
 QUARK = {
-    "qalive": (200, {"status": 200, "code": 0, "data": {"title": "沙丘2 4K"}}),
-    "qformula": (200, {"status": 200, "code": 0, "data": {"title": EVIL_TITLE}}),
+    "qalive": (200, {"status": 200, "code": 0, "data": {"stoken": "st_alive", "title": "沙丘2 4K"}}),
+    "qformula": (200, {"status": 200, "code": 0, "data": {"stoken": "st_formula", "title": EVIL_TITLE}}),
     "qdead": (200, {"status": 200, "code": 41006, "message": "分享不存在"}),
+}
+QUARK_DETAIL = {
+    "st_alive": {"status": 200, "code": 0, "data": {"share": {"status": 1, "title": "沙丘2 4K"}, "list": [{"fid": "1"}]}, "metadata": {"_total": 1}},
+    "st_formula": {"status": 200, "code": 0, "data": {"share": {"status": 1, "title": EVIL_TITLE}, "list": [{"fid": "2"}]}, "metadata": {"_total": 1}},
 }
 
 
@@ -61,6 +65,10 @@ def route(request: httpx.Request) -> httpx.Response:
             return httpx.Response(500, text="oops")
         status, body = QUARK.get(pwd_id, (404, {"code": 41006}))
         return httpx.Response(status, json=body)
+    if "sharepage/detail" in url:
+        stoken = params.get("stoken")
+        body = QUARK_DETAIL.get(stoken, {"status": 200, "code": 0, "data": {"share": {"status": 1}, "list": [{"fid": "x"}]}, "metadata": {"_total": 1}})
+        return httpx.Response(200, json=body)
     if "/scrape" in url:
         # 磁力 scrape 返回 500 模拟不可达或用自定义开关控制
         return httpx.Response(500, text="tracker down")
@@ -184,7 +192,8 @@ def test_collect_query_addressed_baidu_link_falls_back_to_single_link():
     )
     assert [h.url for h in got.hits] == ["https://pan.baidu.com/share/init?surl=BaiduOK"]
     (res,) = build_batch(got)
-    assert res.surl == "BaiduOK"
+    # 实测百度 /share/init?surl=<bare> 去掉了开头 '1'，归一化自动补回 '1' 避免拼出 404 链接与 shorturlinfo errno=2
+    assert res.surl == "1BaiduOK"
     # share/link?shareid= 解析不出 surl，单条和批量都无法验活 → 报"无法识别"
     assert got.unrecognised == ["https://pan.baidu.com/share/link?shareid=1&uk=2"]
 

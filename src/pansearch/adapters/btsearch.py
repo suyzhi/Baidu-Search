@@ -47,6 +47,7 @@ _RSS_ITEM_RE = re.compile(r"<item\b[^>]*>(.*?)</item>", re.I | re.S)
 _RSS_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.I | re.S)
 _RSS_DESC_RE = re.compile(r"<description\b[^>]*>(.*?)</description>", re.I | re.S)
 _RSS_PUBDATE_RE = re.compile(r"<pubDate\b[^>]*>(.*?)</pubDate>", re.I | re.S)
+_RSS_CATEGORY_RE = re.compile(r"<category\b[^>]*>(.*?)</category>", re.I | re.S)
 _RSS_ENCLOSURE_RE = re.compile(r"<enclosure\b[^>]*>", re.I)
 _RSS_LINK_RE = re.compile(r"<link\b[^>]*>(.*?)</link>", re.I | re.S)
 _RSS_LENGTH_RE = re.compile(r'\blength=["\'](\d+)["\']', re.I)
@@ -56,7 +57,8 @@ _NYAA_INFOHASH_RE = re.compile(r"<nyaa:infoHash>([A-Fa-f0-9]{40})</nyaa:infoHash
 _NYAA_SEEDERS_RE = re.compile(r"<nyaa:seeders>(\d+)</nyaa:seeders>", re.I)
 _DESC_SEEDERS_RE = re.compile(r"\bSeeds:\s*(\d+)", re.I)
 _URL_HASH_RE = re.compile(r"(?:hash=|/torrent/|show-)([A-Fa-f0-9]{40})(?![A-Fa-f0-9])", re.I)
-_PLACEHOLDER_DN = frozenset({"rutor.info", "nyaa.si", "bt4g", "btdig"})
+_PLACEHOLDER_DN = frozenset({"rutor.info", "nyaa.si", "bt4g", "btdig", "bitsearch.to"})
+_MAGNET_SITE_PREFIX_RE = re.compile(r"^\[(?:bitsearch\.to|bt4g|btdig)\]\s*", re.I)
 _DEFAULT_TRACKERS = (
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
@@ -290,10 +292,31 @@ DEFAULT_SITES: list[dict] = [
         "verticals": ["movie", "anime", "music", "game", "software", "audio-tool", "ebook", "general"],
     },
     {
-        # sukebei = nyaa 的成人分区（含大量 R18 同人音声/ASMR）。实测搜索页直出 magnet。
+        # BitSearch 全球 DHT 聚合（搜索页直出 40 条 magnet，含 HTML 实体 &#x3D;）
+        "name": "bitsearch",
+        "search": "https://bitsearch.to/search?q={q}",
+        "require_relevant": True,
+        "timeout": 10,
+        "verticals": ["movie", "anime", "music", "game", "software", "audio-tool", "ebook", "general"],
+    },
+    {
+        # TokyoTosho RSS：动画/漫画/音乐/游戏/音声高召回磁力源（默认剔除 hentai 分类）
+        "name": "tokyotosho",
+        "search": "https://www.tokyotosho.info/rss.php?terms={q}",
+        "format": "rss",
+        "exclude_categories": ["hentai"],
+        "require_relevant": True,
+        "timeout": 10,
+        "verticals": ["anime", "comic", "music", "game", "asmr", "movie"],
+    },
+    {
+        # sukebei = nyaa 的成人分区（含大量 R18 同人音声/ASMR）。RSS 直出 infoHash/做种数，跳过 0 做种死种。
         # 默认**开启**；要过滤用 pansearch search --sfw（见 config/sources.yaml 的 adult_sources）。
         "name": "sukebei",
-        "search": "https://sukebei.nyaa.si/?f=0&c=0_0&q={q}",
+        "search": "https://sukebei.nyaa.si/?page=rss&q={q}",
+        "format": "rss",
+        "min_seeders": 1,
+        "timeout": 12,
         "verticals": ["general", "anime", "movie", "asmr"],
         "adult": True,
     },
@@ -322,7 +345,7 @@ def prepare_html(html: str) -> str:
     2. 裸的方括号同样会被当成"正文符号"排除，nyaa 的 dn=[字幕组] 就是这种。
     """
     def fix(m: re.Match) -> str:
-        raw = m.group(0).replace("&amp;", "&")
+        raw = html_mod.unescape(m.group(0))
         return raw.replace("[", "%5B").replace("]", "%5D")
 
     return _MAGNET_ATTR_RE.sub(fix, html)
@@ -330,7 +353,7 @@ def prepare_html(html: str) -> str:
 
 def _magnet_title(url: str) -> str | None:
     """磁力的 dn= 就是发布名（发布组、分辨率、编码都在里面），比页面 title 有用。"""
-    m = _DN_RE.search(url.replace("&amp;", "&"))
+    m = _DN_RE.search(html_mod.unescape(url))
     if not m:
         return None
     raw = m.group(1)
@@ -339,7 +362,7 @@ def _magnet_title(url: str) -> str | None:
         if decoded == raw:
             break
         raw = decoded
-    name = raw.replace("+", " ").strip()
+    name = _MAGNET_SITE_PREFIX_RE.sub("", raw.replace("+", " ").strip()).strip()
     if not name or name.lower() in _PLACEHOLDER_DN:
         return None
     return name
@@ -388,7 +411,7 @@ class BtSearchAdapter(Adapter):
         self.concurrency = max(1, cfg_int(self.cfg, "concurrency", 3))
         self.page_timeout = cfg_float(self.cfg, "page_timeout", 12)
         self.page_concurrency = max(1, cfg_int(self.cfg, "page_concurrency", 4))
-        self.max_sites = cfg_int(self.cfg, "max_sites", 18)
+        self.max_sites = cfg_int(self.cfg, "max_sites", 20)
         # retries: 0 是 sources.yaml 里**真的写着**的值（"不重试：nyaa 的 504 重试会让
         # 单站从 12s 变成 24s"），原来写成 cfg.get("retries") or 1，于是那句配置一直是假的。
         self.retries = max(0, cfg_int(self.cfg, "retries", 1))
@@ -624,11 +647,23 @@ class BtSearchAdapter(Adapter):
         max_items = max(1, cfg_int(site, "max_items", 100))
         extract_pan = bool(site.get("extract_pan_links"))
         allow_adult = bool(site.get("adult"))
+        exclude_cats = [
+            str(c).strip().lower()
+            for c in (site.get("exclude_categories") or [])
+            if str(c).strip()
+        ]
 
         for idx, m_item in enumerate(_RSS_ITEM_RE.finditer(xml_text)):
             if idx >= max_items:
                 break
             block = m_item.group(1)
+            if exclude_cats and not allow_adult:
+                cat_texts = [
+                    html_mod.unescape(_TAG_RE.sub("", mc.group(1))).strip().lower()
+                    for mc in _RSS_CATEGORY_RE.finditer(block)
+                ]
+                if any(needle in cat for cat in cat_texts for needle in exclude_cats):
+                    continue
             m_title = _RSS_TITLE_RE.search(block)
             raw_title = m_title.group(1) if m_title else ""
             cd = _CDATA_RE.search(raw_title)

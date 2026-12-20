@@ -142,6 +142,11 @@ _HOST_RULES: list[tuple[str, PanType]] = [
     ("flathub.org", PanType.DIRECT),
     ("f-droid.org", PanType.DIRECT),
     ("tvmaze.com", PanType.DIRECT),
+    ("huggingface.co", PanType.DIRECT),
+    ("modelscope.cn", PanType.DIRECT),
+    ("civitai.com", PanType.DIRECT),
+    ("npmjs.com", PanType.DIRECT),
+    ("crates.io", PanType.DIRECT),
     ("libgen.", PanType.DIRECT),
     ("sci-hub.", PanType.DIRECT),
 ]
@@ -195,8 +200,10 @@ URL_PWD_RE = re.compile(
 # 分享链接本体（含 URL 编码形态）
 # 字符类排除：全角标点、各类括号引号，以及**所有中日韩字符**
 #   —— 否则 "https://drive.uc.cn/s/xxx我用夸克" 会把中文吃进 URL，产出坏链接
+# 注意：允许 ASCII `!` 出现在 URL 内部（Mega `#F!id!key` / OneDrive `1drv.ms/u/s!xxx` 必需），
+# 末尾感叹号由抽取层的 `.rstrip("...!...")` 剥离。
 URL_RE = re.compile(
-    r"https?://[^\s\"'<>()（）【】「」『』《》，,、。；;：:！!？?\]\[{}|\\^`"
+    r"https?://[^\s\"'<>()（）【】「」『』《》，,、。；;：:！?？\]\[{}|\\^`"
     r"\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]+"
 )
 
@@ -211,7 +218,7 @@ BARE_PAN_HOSTS = tuple(
 )
 BARE_PAN_RE = re.compile(
     rf"(?<![\w.@/-])((?:{'|'.join(re.escape(h) for h in BARE_PAN_HOSTS)})/"
-    r"[^\s\"'<>()（）【】「」『』《》，,、。；;：:！!？?\]\[{}|\\^`"
+    r"[^\s\"'<>()（）【】「」『』《》，,、。；;：:！?？\]\[{}|\\^`"
     r"\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]+)",
     re.I,
 )
@@ -237,16 +244,26 @@ _SHARE_TYPED = frozenset({
     PanType.DOC, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MEGA,
 })
 
-BAIDU_SURL_RE = re.compile(r"pan\.baidu\.com/s/([A-Za-z0-9_-]+)", re.I)
-BAIDU_SURL_ENCODED_RE = re.compile(r"pan\.baidu\.com(?:%2F|/)s(?:%2F|/)([A-Za-z0-9_-]+)", re.I)
+BAIDU_SURL_RE = re.compile(r"(?:pan|yun|eyun)\.baidu\.com/s/([A-Za-z0-9_-]+)", re.I)
+BAIDU_SURL_ENCODED_RE = re.compile(r"(?:pan|yun|eyun)\.baidu\.com(?:%2F|/)s(?:%2F|/)([A-Za-z0-9_-]+)", re.I)
 
 
 # 网盘域名下的"分享路径"形态。网盘主站域名也会出现在登录 / 客户端下载 / 推广链接里，
 # 实测（关键词「三体」，B 环抓到的内容页上）：
 #   auth.aliyundrive.com / www.aliyundrive.com/applink / member.aliyundrive.com /
 #   open.aliyundrive.com  —— 一次查询就带进 10 条"阿里云盘"噪声，全是假资源。
-_SHARE_PATH_RE = re.compile(r"^/(?:s|t|share)(?:/|$)", re.I)
-_MOBILE_PATH_RE = re.compile(r"^/(?:shareweb|link|w/i|m/i|m/s)(?:/|$)", re.I)
+_SHARE_PATH_RE = re.compile(r"^/(?:s|t)/[A-Za-z0-9_-]{3,}", re.I)
+_GUANGYA_SHARE_RE = re.compile(r"^/(?:box/)?share/[A-Za-z0-9_-]{3,}", re.I)
+_MOBILE_PATH_RE = re.compile(r"^/(?:link|w/i|m/i|m/s)/[A-Za-z0-9_-]+", re.I)
+_MOBILE_LINK_ID_RE = re.compile(r"(?:/(?:w|m)/(?:i|s)/|[?&]linkID=|/m/i\?)([A-Za-z0-9_-]{6,})", re.I)
+_SHARE_PATH_TRAILING_CJK_RE = re.compile(
+    r"^(/+(?:s|t)/[A-Za-z0-9_-]+)(?:(?:%20|\s|[(\[])*(?:%(?:E[2-9A-F]|F[0-4])%[89AB][0-9A-F].*|[^\x00-\x7f].*))$",
+    re.I,
+)
+_TRAILING_NON_ASCII_RE = re.compile(
+    r"(?:%20|\s|[(\[])*(?:%(?:E[2-9A-F]|F[0-4])%[89AB][0-9A-F].*|[^\x00-\x7f].*)$",
+    re.I,
+)
 _CTFILE_PATH_RE = re.compile(r"^/(?:f|d|dir|fs|file)/", re.I)
 _P123_CUSTOM_SHARE_RE = re.compile(r"^/[^/]+/[A-Za-z0-9_-]{6,}(?:/|$)")
 _LANZOU_SHARE_RE = re.compile(r"^/(?:tp/)?[A-Za-z0-9_-]{6,}(?:/|$)")
@@ -264,13 +281,11 @@ _MEGA_ID_RE = re.compile(r"(?:/(?:file|folder)/|#F?!)([A-Za-z0-9_-]{6,})", re.I)
 
 
 def looks_like_share(pan_type: "PanType", url: str) -> bool:
-    """该 URL 是不是**分享入口**（而不是网盘主站/登录/下载页）。
-
-    判据故意放宽：路径以 /s、/t、/share 开头、路径里出现 share、或 query 带
-    surl / shareid / sharelink 都算；只有"网盘域名 + 无分享特征的路径"才拦掉。
-    """
+    """该 URL 是不是**分享入口**（而不是网盘主站/登录/下载页或被省略号截断的残缺链接）。"""
     if pan_type not in _SHARE_TYPED:
         return True
+    if not url or url.endswith(("..", "…")) or "…" in url:
+        return False
     parsed = safe_urlsplit(url)
     path = parsed.path or ""
     host = (parsed.hostname or "").lower()
@@ -297,12 +312,24 @@ def looks_like_share(pan_type: "PanType", url: str) -> bool:
             return True
         frag = parsed.fragment or ""
         return bool(frag.startswith(("!", "F!")) and len(frag) >= 8)
-    if _SHARE_PATH_RE.match(path) or "share" in path.lower():
-        return True
     if pan_type is PanType.MOBILE:
-        if _MOBILE_PATH_RE.match(path) or "linkid=" in (parsed.query or "").lower() or "w/i/" in (parsed.fragment or "").lower():
+        if _MOBILE_LINK_ID_RE.search(url) or _MOBILE_PATH_RE.match(path):
             return True
-    elif pan_type is PanType.P123:
+        if path.lower().startswith("/m/i") and parsed.query:
+            return True
+        return False
+    if pan_type is PanType.TIANYI:
+        if re.match(r"^/t/[A-Za-z0-9_-]+", path, re.I):
+            return True
+        if path.rstrip("/").lower() == "/web/share":
+            qs = parse_qs(parsed.query)
+            return bool(qs.get("code"))
+        return False
+    if _SHARE_PATH_RE.match(path):
+        return True
+    if pan_type is PanType.GUANGYA and _GUANGYA_SHARE_RE.match(path):
+        return True
+    if pan_type is PanType.P123:
         if ".share." in host and _P123_CUSTOM_SHARE_RE.match(path):
             return True
     elif pan_type is PanType.CTFILE:
@@ -375,9 +402,11 @@ def fast_classify_url(url: str) -> tuple[PanType, str | None, str | None, str | 
             if ":" not in raw_host and raw_host.isascii():
                 host = raw_host.lower()
                 pan = _pan_from_host(host)
-                if pan in (PanType.OTHER, PanType.BAIDU, PanType.DIRECT, PanType.MEGA, PanType.GDRIVE, PanType.ONEDRIVE):
+                if pan in (PanType.OTHER, PanType.BAIDU, PanType.DIRECT, PanType.MEGA, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MOBILE):
                     return pan, None, None, None
                 path = url[slash:].rstrip("/")
+                if "%" in path or not path.isascii():
+                    return pan, None, None, None
                 if path:
                     return pan, None, f"{pan.value}:{host}{path}", url
                 return pan, None, None, None
@@ -406,7 +435,7 @@ def find_pwd(text: str) -> str | None:
 
 
 def pwd_from_url(url: str) -> str | None:
-    """从链接自身取提取码：?pwd=xxxx / #xxxx"""
+    """从链接自身取提取码：?pwd=xxxx / #xxxx / URL 编码尾随的「（访问码：xxxx）」"""
     m = URL_PWD_RE.search(url)
     if m:
         return m.group(1)
@@ -418,6 +447,12 @@ def pwd_from_url(url: str) -> str | None:
         v = qs.get(k)
         if v and re.fullmatch(r"[A-Za-z0-9]{4}", v[0]):
             return v[0]
+    if "%" in url or not url.isascii():
+        sp = safe_urlsplit(url)
+        decoded_tail = unquote(f"{sp.path or ''} {sp.query or ''} {sp.fragment or ''}")
+        m_tail = PWD_RE.search(decoded_tail)
+        if m_tail:
+            return m_tail.group(1)
     return None
 
 
@@ -441,6 +476,10 @@ def parse_baidu(url: str) -> tuple[str | None, str | None]:
     qs = parse_qs(safe_urlsplit(decoded).query)
     surl = (qs.get("surl") or [None])[0]
     if surl:
+        # 百度 /share/init?surl=<bare> 会去掉开头 '1'（如 22 位 token），直接拼 /s/<bare> 会 404
+        # 且 shorturlinfo 恒返 errno=2；还原成带 '1' 的完整 surl。
+        if not surl.startswith("1") or len(surl) == 22:
+            surl = "1" + surl
         return surl, pwd
     return None, pwd
 
@@ -481,21 +520,49 @@ def normalize_url(pan_type: PanType, url: str, surl: str | None, pwd: str | None
             base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
             return f"{base}#{parsed.fragment}" if parsed.fragment else base
         return url
-    # 常见干净 URL 快路径：无 query/fragment 时直接返回，省去 urlsplit
+    if pan_type is PanType.TIANYI:
+        parsed = safe_urlsplit(url)
+        if parsed.path.rstrip("/").lower() == "/web/share":
+            qs_code = (parse_qs(parsed.query).get("code") or [None])[0]
+            if qs_code:
+                return f"https://cloud.189.cn/t/{qs_code}"
+    if pan_type is PanType.MOBILE:
+        # 移动云盘分享标识常位于 #/w/i/<id> fragment 或 ?linkID= query 中，绝不能截断；
+        # 但需剥离尾随的 URL 编码/中文提取码尾巴（如「（提取码：xxxx）」与零宽空格）
+        parsed = safe_urlsplit(url)
+        if parsed.scheme and parsed.netloc:
+            path = _TRAILING_NON_ASCII_RE.sub("", parsed.path or "")
+            query = _TRAILING_NON_ASCII_RE.sub("", parsed.query or "")
+            fragment = _TRAILING_NON_ASCII_RE.sub("", parsed.fragment or "")
+            base = f"{parsed.scheme}://{parsed.netloc}{path}"
+            if query:
+                base = f"{base}?{query}"
+            if fragment:
+                base = f"{base}#{fragment}"
+            return base
+        return url
+    # 常见干净 URL 快路径：无 query/fragment/百分号编码/非ASCII 时直接返回，省去 urlsplit
     if (
         pan_type not in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE)
         and url.startswith(("https://", "http://"))
         and "?" not in url
         and "#" not in url
+        and "%" not in url
+        and url.isascii()
     ):
         return url
     parsed = safe_urlsplit(url)
     if parsed.scheme and parsed.netloc:
+        path = parsed.path
+        if pan_type in _SHARE_TYPED and ("%" in path or not path.isascii()):
+            m_clean = _SHARE_PATH_TRAILING_CJK_RE.match(path)
+            if m_clean:
+                path = m_clean.group(1)
         if pan_type in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE) and parsed.query:
             # 直链 / GDrive(?id=) / OneDrive(?resid=) 的查询串即资源标识，不能截掉
-            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{parsed.query}"
+            return f"{parsed.scheme}://{parsed.netloc}{path}?{parsed.query}"
         # 去掉跟踪参数，保留路径
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        return f"{parsed.scheme}://{parsed.netloc}{path}"
     return url
 
 
@@ -518,13 +585,25 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
         if m:
             return f"mega:{m.group(1)}"
         return f"mega:{url}"
+    if pan_type is PanType.TIANYI:
+        parsed_ty = safe_urlsplit(url)
+        if parsed_ty.path.rstrip("/").lower() == "/web/share":
+            qs_code = (parse_qs(parsed_ty.query).get("code") or [None])[0]
+            if qs_code:
+                return f"tianyi:cloud.189.cn/t/{qs_code}"
+    if pan_type is PanType.MOBILE:
+        m_mob = _MOBILE_LINK_ID_RE.search(url)
+        if m_mob:
+            return f"mobile:{m_mob.group(1)}"
     # 常见干净网盘分享链接快路径（避免反复 urlsplit）
     if (
-        pan_type not in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE)
+        pan_type not in (PanType.DIRECT, PanType.GDRIVE, PanType.ONEDRIVE, PanType.MOBILE)
         and url.startswith(("https://", "http://"))
         and "?" not in url
         and "#" not in url
         and "@" not in url
+        and "%" not in url
+        and url.isascii()
     ):
         start = 8 if url[4] == "s" else 7
         slash = url.find("/", start)
@@ -536,6 +615,10 @@ def resource_key(pan_type: PanType, url: str, surl: str | None) -> str:
                     return f"{pan_type.value}:{host.lower()}{path}"
     parsed = safe_urlsplit(url)
     path = parsed.path.rstrip("/")
+    if pan_type in _SHARE_TYPED and ("%" in path or not path.isascii()):
+        m_clean = _SHARE_PATH_TRAILING_CJK_RE.match(path)
+        if m_clean:
+            path = m_clean.group(1)
     if pan_type is PanType.GDRIVE:
         m_gd = re.search(r"/(?:file/d|folders)/([A-Za-z0-9_-]{10,})", path, re.I)
         if m_gd:

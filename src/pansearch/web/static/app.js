@@ -18,16 +18,18 @@
   ];
   const TYPE_LABELS = Object.fromEntries(TYPES);
   const SOURCE_LABELS = {
-    telegram: 'TG 频道', pansou: 'PanSou', bilibili: 'B 站', btsearch: 'BT',
-    apisources: '公开 API', sitesearch: '资源站', websearch: '搜索引擎'
+    telegram: 'TG 频道', pansou: 'PanSou', panagg: '盘搜聚合', bilibili: 'B 站', btsearch: 'BT',
+    apisources: '公开 API', sitesearch: '资源站', community: '技术社区', websearch: '搜索引擎'
   };
   const SOURCE_KINDS = {
     telegram: ['tg', 'telegram'],
     pansou: ['pansou'],
+    panagg: ['panagg'],
     bilibili: ['bilibili'],
     btsearch: ['bt', 'btsearch'],
     apisources: ['api', 'apisources'],
     sitesearch: ['forum', 'sitesearch'],
+    community: ['community'],
     websearch: ['websearch']
   };
   const STATUS_TEXT = {ok: '正常', empty: '无结果', degraded: '部分失败', timeout: '超时', error: '失败'};
@@ -1404,7 +1406,7 @@
         ' 失败/超时，本次结果可能不全（点击上方数据源胶囊查看详情）</div>';
     }
     if (vs.unsupported && !d.strict) {
-      html += '<div class="warn">⚠ ' + vs.unsupported + ' 条结果来自不支持验活的网盘（迅雷/UC/123/PikPak/磁力），' +
+      html += '<div class="warn">⚠ ' + vs.unsupported + ' 条结果来自不支持验活的网盘（迅雷/PikPak/城通/光鸭/OneDrive/电驴等），' +
         '未经验证 —— 勾选「严格剔除」可一并去掉</div>';
     }
 

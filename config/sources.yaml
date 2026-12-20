@@ -44,6 +44,23 @@ sources:
     concurrency: 2
     rate_limit_qps: 5.0
 
+  # ---- A 环补充：公开免鉴权网盘搜索聚合 API（影盘社 Melost / NASPT / QuarkRes / Quark4K）----
+  # 无需本地 Docker PanSou，直连多个实测稳定的公开网盘检索 JSON API，
+  # 并发召回百度 / 夸克 / 阿里 / UC / 迅雷结构化分享链接与提取码（实测 <1.5s）。
+  panagg:
+    enabled: true
+    kind: panagg
+    weight: 0.9
+    deadline: 15
+    api_timeout: 8
+    melost_size: 15
+    melost_types:
+      - ""
+      - BDY
+      - ALY
+      - UC
+      - XUNLEI
+
 
   # ---- C 环：B 站内搜（视频简介 + 评论区）----
   # 网盘链接的真实产地：影视/软件的分享链接常常只贴在视频简介与评论区里
@@ -83,9 +100,9 @@ sources:
     deadline: 25
     # 主查询 + 补搜会让这个源跑 2~3 遍；限速 1.5 qps 会把它们串成 30s+，
     # 表现就是"整源超时、什么都没拿到"。放到 12 qps + 并发 14 让 17 个站并行跑完。
-    concurrency: 14
+    concurrency: 16
     rate_limit_qps: 12.0
-    max_sites: 18
+    max_sites: 20
     # 不重试：nyaa 的 504 重试会让单站从 12s 变成 24s，正好顶到整源预算上限，
     # 于是"所有站都被一个站的偶发抖动拖住"。宁可少一次重试，也不要整源被砍。
     retries: 0
@@ -136,14 +153,30 @@ sources:
     # 上轮试过 16 个：实测频繁 12s 预算跑不完 → 整源超时、返回 0 条，
     # 反而不如少打几个把结果拿回来。
     deadline: 25            # 放宽到 25s：页站本身就是慢源，宁可等它跑完
-    concurrency: 8          # 同时打几个站
-    max_sites: 10           # 每个查询最多打几个站
+    concurrency: 10         # 同时打几个站
+    max_sites: 12           # 每个查询最多打几个站（覆盖更多新增垂直网盘站）
     max_pages: 4            # 每个站最多跟进几个详情页（再多收益很小）
     page_timeout: 12
     page_concurrency: 10
     # 使用 config/sites.yaml 的分类路由；固定列表会绕过路由，搜电影也打软件站。
     # 临时定向排查时才显式指定列表，日常保持 null。
     sites: null
+
+  # ---- C 环：技术社区 / 开源 Issue / 博客直采（GitHub / Gitee / V2EX / CSDN / 掘金）----
+  # 聚合站与 TG 频道之外的重要网盘来源：教程/软件/电子书/资料合集常直接贴在 GitHub/Gitee Issue、
+  # V2EX 回复与 CSDN/掘金文章中。主查询运行一次，博客正文抓取前过标题相关性闸门。
+  community:
+    enabled: true
+    kind: community
+    weight: 0.75
+    deadline: 18
+    api_timeout: 8
+    page_timeout: 8
+    max_articles: 4
+    max_v2ex_replies: 3
+    page_concurrency: 6
+    github_min_interval: 6.0
+    github_cooldown: 60.0
 
   # ---- B 环：搜索引擎定向检索（捞聚合站搜不到的"野链接"）----
   # 两阶段：先搜到"资源讨论页"，再抓这些页面抽网盘链接。
@@ -200,9 +233,9 @@ sources:
       searxng: "http://127.0.0.1:8889/search?q={q}&format=json"
     templates:
       # 引擎不索引 pan.baidu.com/s 本身，但**索引"资源讨论页"**；
-      # 两条模板同时覆盖百度/夸克/阿里网盘直出与讨论页跟进。
-      - '{kw} 百度网盘 OR 夸克网盘'
-      - '{kw} 网盘 提取码 分享'
+      # 两条模板同时覆盖百度/夸克/阿里/123/天翼网盘直出与讨论页跟进。
+      - '{kw} 百度网盘 OR 夸克网盘 OR 阿里云盘'
+      - '{kw} 网盘 OR 123云盘 OR 天翼云盘 提取码'
     # 纯英文/ASCII 查询（如 Omnisphere / Serum / Inception / transformer）自动切英文资源模板
     english_templates:
       - '{kw} download OR magnet OR torrent'
@@ -226,15 +259,20 @@ verify:
   budget: 150
   deadline: 8               # 有限预算模式最多等待 8 秒；未完成的保留为未校验
   # 各网盘验活的独立限速（覆盖 config/pan_errno.yaml 里的 qps）
+  # 实测校准：阿里 >10 并发触发 429、115 高频触发 405 WAF，放缓限速换取高准确率
   services:
-    quark:  {qps: 10.0}
-    aliyun: {qps: 10.0}
-    "115":  {qps: 6.0}
-    tianyi: {qps: 6.0}
+    quark:  {qps: 4.5}
+    uc:     {qps: 4.5}
+    aliyun: {qps: 3.0}
+    "115":  {qps: 2.0}
+    tianyi: {qps: 4.0}
+    "123":  {qps: 4.0}
+    mobile: {qps: 4.0}
 
 scoring:
   kind_weight:
     pansou: 1.0
+    panagg: 0.9
     tg: 0.9
     # API 直链（arXiv/Crossref/OpenAlex/MangaDex）是结构化来源，可信度高。
     # 漏配这一项会掉到默认 0.6 —— 实测学术查询里直链会被"侵略机器 War Machine"
@@ -242,6 +280,7 @@ scoring:
     api: 0.95
     bilibili: 0.8
     forum: 0.8
+    community: 0.75
     # BT / 磁力站：磁力不需要提取码也不用验活，但稀有度/可信度低于网盘分享，
     # 且大量是"字幕组压片"，所以权重压在论坛之下、搜索引擎之上。
     bt: 0.55

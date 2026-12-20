@@ -131,12 +131,12 @@ def test_select_sites_follows_verticals():
     audio_names = [s["name"] for s in a.select_sites("Omnisphere")]
     assert audio_names == [
         "nyaa", "torrents_csv", "knaben", "solidtorrents", "apibay", "btdig",
-        "limetorrents", "rutor", "bt4g",
+        "limetorrents", "rutor", "bt4g", "bitsearch",
     ]
     anime_names = {s["name"] for s in a.select_sites("蜡笔小新 剧场版")}
-    assert {"kisssub", "bangumi_moe", "subsplease", "yts_bt"} <= anime_names
+    assert {"kisssub", "bangumi_moe", "subsplease", "yts_bt", "tokyotosho", "bitsearch"} <= anime_names
     movie_names = {s["name"] for s in a.select_sites("沙丘 电影")}
-    assert {"yts_bt", "limetorrents", "rutor", "bt4g"} <= movie_names
+    assert {"yts_bt", "limetorrents", "rutor", "bt4g", "bitsearch"} <= movie_names
     asmr_names = [s["name"] for s in a.select_sites("ASMR 耳かき")]
     assert "nyaa" in asmr_names and "acgnx" in asmr_names and "knaben" in asmr_names and "sukebei" in asmr_names
     # "三体" 不含任何垂直领域特征词 → 走"全都打"的兜底分支，所以是全部站点；
@@ -592,3 +592,49 @@ async def test_apibay_skips_pure_cjk_and_drops_unrelated_english_top100():
         hits = await a.search("Dune", client)
     assert len(seen_urls) == 1
     assert [h.title for h in hits] == ["Dune Part Two (2024) 2160p"]
+
+
+async def test_bitsearch_entity_decoding_and_tokyotosho_exclude_categories():
+    """BitSearch 还原 &#x3D; 并剥离 [bitsearch.to] 前缀；TokyoTosho 排除 hentai 分类。"""
+    from pansearch.adapters.btsearch import BtSearchAdapter, DEFAULT_SITES
+
+    bitsearch_html = (
+        f'<a href="magnet:?xt&#x3D;urn:btih:{H1}&amp;dn&#x3D;%5Bbitsearch.to%5D+Dune+Part+Two+2024+1080p">DL</a>'
+    )
+    tokyotosho_rss = f"""<?xml version="1.0"?>
+    <rss><channel>
+      <item>
+        <title>Dune Anime OST FLAC</title>
+        <category>Music</category>
+        <description><![CDATA[<a href="magnet:?xt=urn:btih:{H1}">Magnet</a>]]></description>
+      </item>
+      <item>
+        <title>Dune Hentai Doujin</title>
+        <category>Hentai (Anime)</category>
+        <description><![CDATA[<a href="magnet:?xt=urn:btih:{H2}">Magnet</a>]]></description>
+      </item>
+    </channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "bitsearch" in url:
+            return httpx.Response(200, text=bitsearch_html)
+        if "tokyotosho" in url:
+            return httpx.Response(200, text=tokyotosho_rss)
+        return httpx.Response(404)
+
+    sites = [s for s in DEFAULT_SITES if s["name"] in ("bitsearch", "tokyotosho")]
+    assert len(sites) == 2
+    # sukebei 已升级为 RSS 且过滤 0 做种
+    sukebei = next(s for s in DEFAULT_SITES if s["name"] == "sukebei")
+    assert sukebei["format"] == "rss" and sukebei.get("min_seeders") == 1 and sukebei.get("adult") is True
+
+    a = BtSearchAdapter({"sites": sites, "max_sites": 4})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        hits = await a.search("Dune", client)
+
+    by_src = {h.source: h for h in hits}
+    assert "bt:bitsearch" in by_src
+    assert by_src["bt:bitsearch"].title == "Dune Part Two 2024 1080p"
+    assert "bt:tokyotosho" in by_src
+    assert [h.title for h in hits if h.source == "bt:tokyotosho"] == ["Dune Anime OST FLAC"]

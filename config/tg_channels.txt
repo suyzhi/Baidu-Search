@@ -596,3 +596,41 @@ aipojujlb
 quanwangzy
 # 垂直领域: academic（1 个）
 yanbao139
+
+# ---- 2026-12-19 严格质量审查 + 实测高产活跃频道新增（已排查去重与恶意内容）----
+# 垂直领域: ebook / general（2 个）
+kuake0007
+dzsfx
+# 垂直领域: movie / anime（2 个）
+xkykMoviePan
+wpzyhz
+# 垂直领域: software（1 个）
+ahfxs0
+# 垂直领域: course（2 个）
+todayisnice
+quarkshare
+# 垂直领域: general / movie / anime（5 个，实测高产且无垃圾）
+ucwangpan
+CN_ani115
+zh_video
+Resourcesharing
+xlshare
+# ---- 2026-12-19 第二轮实测活跃干净网盘频道补充（15 个，覆盖夸克/百度/阿里/UC/迅雷/123/光鸭/城通电子书）----
+# 垂直领域: ebook（2 个）
+dianzhishu
+ypzyfx
+# 垂直领域: software / course / general（5 个）
+fuliziyuan
+kkwpzy
+bdwpzy
+yunpanbaidu
+ucbaidu
+# 垂直领域: movie / general 多网盘（8 个）
+shareAliyun00
+LANB207416
+guangyayp
+alypnt
+pxyunpanquark
+pxyunpanbaidu
+pxyunpanuc
+Quark_4k

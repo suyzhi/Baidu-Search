@@ -61,7 +61,7 @@ def build_resources(hits: Iterable[RawHit]) -> list[Resource]:
         pwd = hit.pwd
         if key is None:
             if not pwd and pan_type not in _NO_PWD_TYPES:
-                if "?" in url or "#" in url or "&" in url:
+                if "?" in url or "#" in url or "&" in url or "%" in url or not url.isascii():
                     pwd = pwd_from_url(url)
             if pan_type is PanType.BAIDU:
                 surl, _ = parse_baidu(url)

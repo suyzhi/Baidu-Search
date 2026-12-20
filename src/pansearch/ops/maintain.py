@@ -71,14 +71,27 @@ def rebuild_url(key: str) -> str | None:
     """把资源键还原成可验活的 URL。
 
     键的形态（见 parsing.normalize.resource_key）：baidu:1AbCdEf /
-    quark:pan.quark.cn/s/xxx / 115:115cdn.com/s/xxx。百度必须拼回
-    pan.baidu.com/s/<surl>（键里只存了 surl），其它网盘直接用原来的 host+path。
+    mobile:<linkID> / magnet:<hash> / gdrive:<id> /
+    quark:pan.quark.cn/s/xxx / 115:115cdn.com/s/xxx。
     """
     pan, _, rest = str(key or "").partition(":")
     if not rest or not pan:
         return None
     if pan == PanType.BAIDU.value:
         return f"https://pan.baidu.com/s/{rest}"
+    if pan == PanType.MOBILE.value:
+        if "/" in rest:
+            return f"https://{rest}"
+        return f"https://yun.139.com/shareweb/#/w/i/{rest}"
+    if pan == PanType.MAGNET.value:
+        return rest if rest.lower().startswith("magnet:") else f"magnet:?xt=urn:btih:{rest}"
+    if pan == PanType.GDRIVE.value:
+        if "/" in rest:
+            return f"https://{rest}"
+        return f"https://drive.google.com/file/d/{rest}/view"
+    if pan in (PanType.MEGA.value, PanType.ED2K.value):
+        # mega:<id> 丢失了 file/folder 类型，避免误按 file 验活误杀 folder；ed2k 暂不支持验活
+        return None
     return f"https://{rest}"
 
 
